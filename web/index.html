@@ -82,12 +82,28 @@
   }
   .icon-btn:hover{color:#fff;border-color:rgba(255,255,255,.28)}
   .watch-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:1px}
-  .watch-item button{
-    width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;
-    padding:7px 10px;border:0;border-radius:8px;background:transparent;color:#D5DFE9;font-size:13px;cursor:pointer;text-align:left;
+  .watch-item{display:flex;align-items:center;gap:2px}
+  .watch-item .wk-main{
+    flex:1;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:8px;
+    padding:7px 8px 7px 10px;border:0;border-radius:8px;background:transparent;color:#D5DFE9;font-size:13px;cursor:pointer;text-align:left;
   }
-  .watch-item button:hover{background:rgba(255,255,255,.07);color:#fff}
+  .watch-item .wk-main:hover{background:rgba(255,255,255,.07);color:#fff}
+  .watch-item .wk-del{flex:0 0 auto;width:22px;height:22px;border:0;border-radius:6px;background:transparent;color:#7F93A8;font-size:14px;line-height:1;cursor:pointer;opacity:0;transition:opacity .15s,background .15s,color .15s}
+  .watch-item:hover .wk-del,.watch-item:focus-within .wk-del{opacity:1}
+  .watch-item .wk-del:hover{background:rgba(198,59,47,.25);color:#FFB4AA}
   .watch-item .code{font-size:11px;color:#7F93A8;font-variant-numeric:tabular-nums;font-family:var(--mono)}
+  .watch-add{display:flex;gap:6px;margin-top:9px;padding:0 2px}
+  .watch-add input{flex:1;min-width:0;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);border-radius:8px;color:#E8EDF3;font-size:12.5px;padding:7px 9px;outline:none}
+  .watch-add input::placeholder{color:#6E8196}
+  .watch-add input:focus{border-color:rgba(255,255,255,.3)}
+  .watch-add .icon-btn{padding:0 9px;font-size:14px}
+  .watch-suggest{display:flex;flex-direction:column;gap:2px;margin-top:6px;max-height:168px;overflow-y:auto}
+  .watch-suggest button{display:flex;justify-content:space-between;gap:8px;width:100%;border:0;background:rgba(255,255,255,.05);border-radius:7px;color:#D5DFE9;font-size:12.5px;padding:6px 9px;cursor:pointer;text-align:left}
+  .watch-suggest button:hover{background:rgba(255,255,255,.1)}
+  .watch-suggest .code{font-size:11px;color:#7F93A8;font-family:var(--mono)}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(8px);background:#17324D;color:#fff;font-size:13px;padding:9px 16px;border-radius:999px;box-shadow:0 12px 30px -12px rgba(0,0,0,.5);opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:99;max-width:80vw;text-align:center}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .toast.err{background:#8E3329}
 
   .sidebar-foot{margin-top:auto;padding:18px 10px 0;font-size:11px;line-height:1.65;color:#6E8196}
 
@@ -358,6 +374,11 @@
         <button class="icon-btn" id="refreshBtn" title="忽略当日缓存，重新取数并扫描">刷新</button>
       </div>
       <ul class="watch-list" id="watchList"></ul>
+      <div class="watch-add">
+        <input id="watchInput" type="text" placeholder="添加股票：代码或名称" autocomplete="off" aria-label="添加自选股">
+        <button class="icon-btn" id="watchAddBtn" type="button" title="加入自选">＋</button>
+      </div>
+      <div class="watch-suggest" id="watchSuggest"></div>
     </div>
 
     <div class="sidebar-foot">
@@ -827,6 +848,7 @@
     else if (r.intent === 'scan') html = scanCard(r.data);
     else if (r.intent === 'report') html = reportCard(r.data);
     else if (r.intent === 'backtest') html = backtestCard(r.data);
+    else if (r.intent === 'watchlist') { html = watchlistCard(r.data); refreshStatus(); }
     else html = helpCard(r.data || {});
     return appendAssistant(html, resp.summary || '');
   }
@@ -907,7 +929,60 @@
 
     const wl = st.watchlist || [];
     document.getElementById('watchCount').textContent = wl.length ? '· ' + wl.length : '';
-    document.getElementById('watchList').innerHTML = wl.map(w => `<li class="watch-item"><button type="button" data-code="${esc(w.code)}" data-name="${esc(w.name || w.code)}"><span>${esc(w.name || w.code)}</span><span class="code">${esc(w.code)}</span></button></li>`).join('');
+    document.getElementById('watchList').innerHTML = wl.map(w => `<li class="watch-item"><button type="button" class="wk-main" data-code="${esc(w.code)}" data-name="${esc(w.name || w.code)}"><span>${esc(w.name || w.code)}</span><span class="code">${esc(w.code)}</span></button><button type="button" class="wk-del" data-del="${esc(w.code)}" title="移出自选" aria-label="移出自选">×</button></li>`).join('');
+  }
+
+  function toast(msg, isErr){
+    let el = document.getElementById('toast');
+    if (!el) { el = document.createElement('div'); el.id = 'toast'; el.className = 'toast'; document.body.appendChild(el); }
+    el.textContent = msg;
+    el.className = 'toast show' + (isErr ? ' err' : '');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.className = 'toast' + (isErr ? ' err' : ''); }, 2800);
+  }
+
+  async function refreshStatus(){
+    try { const resp = await api('/api/status'); renderStatus(resp.data); } catch (e) { /* 忽略刷新失败 */ }
+  }
+
+  function watchlistCard(d){
+    const wl = d.watchlist || [];
+    const items = wl.map(w => `<span class="tag-inline">${esc(w.name || w.code)} ${esc(w.code)}</span>`).join('');
+    return `<div class="card"><div class="help-card">
+      <p style="margin-bottom:10px">当前自选观察池共 <b>${wl.length}</b> 只：</p>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:12px">${items}</div>
+      <div class="example-row"><button type="button" class="chip" data-prompt="扫描我的自选股">扫描我的自选股</button><button type="button" class="chip" data-prompt="今天行情复盘">今天行情复盘</button></div>
+      <p style="margin-top:12px;font-size:12.5px;color:var(--ink-3)">也可以在左侧自选池点 × 移除，或在输入框里搜代码、名称直接添加。</p>
+    </div></div>`;
+  }
+
+  async function addWatch(value){
+    const v = (value || '').trim();
+    if (!v) return;
+    try {
+      const resp = await api('/api/watchlist/add', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({symbol: v})});
+      const d = resp.data;
+      await refreshStatus();
+      const inp = document.getElementById('watchInput'); if (inp) inp.value = '';
+      renderSuggest([]);
+      toast((d.added ? '已加入自选：' : '已在自选池中：') + d.item.name + '（' + d.item.code + '）');
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function removeWatch(code){
+    if (!code) return;
+    try {
+      const resp = await api('/api/watchlist/remove', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({code: code})});
+      const d = resp.data;
+      await refreshStatus();
+      toast('已移出自选：' + d.removed.name + '（' + d.removed.code + '）');
+    } catch (err) { toast(err.message, true); }
+  }
+
+  function renderSuggest(items){
+    const box = document.getElementById('watchSuggest');
+    if (!box) return;
+    box.innerHTML = (items || []).map(it => `<button type="button" data-add-code="${esc(it.code)}"><span>${esc(it.name)}</span><span class="code">${esc(it.code)}</span></button>`).join('');
   }
 
   function renderWelcome(){
@@ -943,12 +1018,33 @@
 
   /* ---------------- events ---------------- */
   document.addEventListener('click', e => {
+    const del = e.target.closest('#watchList [data-del]');
+    if (del) { e.stopPropagation(); removeWatch(del.dataset.del); return; }
+    const add = e.target.closest('#watchSuggest [data-add-code]');
+    if (add) { addWatch(add.dataset.addCode); return; }
     const p = e.target.closest('[data-prompt]');
     if (p) { sendMessage(p.getAttribute('data-prompt')); return; }
-    const w = e.target.closest('#watchList button[data-code]');
+    const w = e.target.closest('#watchList .wk-main[data-code]');
     if (w) { analyzeSymbol(w.dataset.code, w.dataset.name); return; }
     const f = e.target.closest('.focus[data-code], tr.clickable[data-code]');
     if (f) { analyzeSymbol(f.dataset.code, f.dataset.name); return; }
+  });
+
+  document.getElementById('watchAddBtn').addEventListener('click', () => addWatch(document.getElementById('watchInput').value));
+  document.getElementById('watchInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addWatch(e.target.value); }
+  });
+  let watchTimer = null;
+  document.getElementById('watchInput').addEventListener('input', e => {
+    const q = e.target.value.trim();
+    clearTimeout(watchTimer);
+    if (!q) { renderSuggest([]); return; }
+    watchTimer = setTimeout(async () => {
+      try {
+        const resp = await api('/api/search?q=' + encodeURIComponent(q));
+        renderSuggest((resp.data.items || []).slice(0, 6));
+      } catch (err) { renderSuggest([]); }
+    }, 220);
   });
 
   document.getElementById('refreshBtn').addEventListener('click', () => {

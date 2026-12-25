@@ -80,10 +80,24 @@ def test_official_mapping() -> List[str]:
     return ["test_official_mapping: PASS (官方K线映射→指标→评分全链路，换手率缺失不报错)"]
 
 
+def test_nl_keyword() -> List[str]:
+    """自然语言清洗：从整句里抠出股票名，供官方检索兜底识别。"""
+    from app import _extract_keyword
+    cases = {
+        "恒宝股份今天的走势怎么样": "恒宝股份",
+        "把恒宝股份加入自选股": "恒宝股份",
+        "从自选股删除比亚迪": "比亚迪",
+    }
+    for sentence, want in cases.items():
+        got = _extract_keyword(sentence)
+        assert got == want, f"{sentence!r} -> {got!r}, expected {want!r}"
+    return ["test_nl_keyword: PASS (3 句自然语言均正确抠出股票名)"]
+
+
 def run_all() -> Tuple[bool, List[str]]:
     lines: List[str] = []
     ok = True
-    for fn in (test_indicators, test_parse_payload, test_no_lookahead, test_official_mapping):
+    for fn in (test_indicators, test_parse_payload, test_no_lookahead, test_official_mapping, test_nl_keyword):
         try:
             lines.extend(fn())
         except Exception as exc:

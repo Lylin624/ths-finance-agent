@@ -45,9 +45,10 @@ def prepare(code: str, refresh: bool = False, provider: str | None = None, name:
     info = normalize_symbol(code)
     payload = fetch_kline(info["symbol"], 1200, refresh=refresh, provider=provider, name=name)
     rows = payload["rows"]
-    # 盘中抓取时接口可能带上当日未收盘的半截K线；统一剔除，保证跨标的同一交易日口径
-    today = datetime.now().strftime("%Y%m%d")
-    if rows and rows[-1]["date"] == today:
+    # 盘中抓取时接口可能带上当日未收盘的半截K线；15:05 前剔除，收盘后保留当日已完成的K线
+    now = datetime.now()
+    today = now.strftime("%Y%m%d")
+    if rows and rows[-1]["date"] == today and now.strftime("%H:%M") < "15:05":
         rows = rows[:-1]
     bars = compute_indicators(rows)
     ev = evaluate(bars)

@@ -27,13 +27,14 @@ python agent.py scan                                    # 自选池扫描（8只
 python agent.py analyze 600519                          # 单股诊断（可传 600519/600519.SH/sz000858）
 python agent.py report                                  # 每日复盘（温度/重点观察/风险清单）
 python agent.py backtest                                # 近1200交易日回测（MACD金叉 vs KDJ+MACD共振）
-python agent.py selftest                                # 4 项离线自检
+python agent.py selftest                                # 5 项离线自检
 python agent.py analyze 600519 --provider official      # 强制官方接口
 python agent.py scan --symbols 600519,300750 --refresh
 ```
 
 - 数据源：`auto`（默认）下，有 `HITHINK_FINANCE_API_KEY` 就走官方 Financial-API，官方调用失败自动降级到公开日 K 接口并写明原因；没 Key 直接用公开日 K 接口。`THS_PROVIDER=official|public` 可以强制指定。用户明确要求用官方数据但没配 Key 时，直接说「未配置 HITHINK_FINANCE_API_KEY」，不要假装走的是官方接口。
 - Key 配置：在项目根目录 `.env` 里写 `HITHINK_FINANCE_API_KEY=...`（格式见 `.env.example`），或者用环境变量。页面上只显示脱敏提示。
+- 标的识别与自选池：任意 A 股名称会先用官方检索解析成代码，再取数评分；自选池可在网页侧边栏搜索添加、点 × 移除，也可以在对话里说「把恒宝股份加入自选」「从自选股删除恒宝股份」，改动写回 `watchlist.json`。
 - 输出：CLI 把 Markdown 报告写到 `outputs/`；网页版直接渲染评分环、K 线图、指标卡片和明细表。
 - 网页版接口：`GET /`、`GET /api/status`、`GET /api/search?q=`、`POST /api/chat`、`POST /api/analyze`、`POST /api/scan`、`POST /api/report`、`POST /api/backtest`，另外支持 `/?q=分析贵州茅台` 直达提问。
 
@@ -45,6 +46,7 @@ python agent.py scan --symbols 600519,300750 --refresh
 | 扫一遍关注列表 | 对话「扫描我的自选股」 | `scan` | 按评分排序的表格 + 统计 + 风险清单 |
 | 今日复盘/市场温度 | 对话「今天行情复盘」 | `report` | 自选池涨跌家数 + 评分前 2 重点观察 + 风险清单 |
 | 策略回测 | 对话「回测 MACD 金叉策略」 | `backtest` | 样本口径 + 汇总（平均年化/回撤/跑赢比例）+ 结论与局限 |
+| 增删自选 | 侧边栏输入框，或对话「把恒宝股份加入自选」 | 改 `watchlist.json` | 返回更新后的自选池，下一步扫描直接生效 |
 
 ## 表达纪律
 
@@ -62,4 +64,4 @@ python agent.py scan --symbols 600519,300750 --refresh
 - 评分（0 到 100）：趋势结构 30 + MACD 25 + KDJ 20 + RSI 10 + 量能 15；≥75 强势关注、≥60 偏多观察、≥45 中性、≥30 偏弱、<30 弱势回避。
 - 回测：信号按当日收盘计算，**次日开盘成交**；单边费率 0.06%；只做多、满仓单标的；不含涨跌停、停牌、税费细节。
 - 官方日 K 取 `interval=1d&adjust=forward`（前复权，近 6 年窗口后截取近 1200 根）；公开接口用日 K 默认口径。
-- 盘中口径：剔除当日未收盘 K 线，统一按上一交易日收盘计算。
+- 盘中口径：15:05 前剔除当日未收盘 K 线，按上一交易日收盘计算；收盘后保留当日完整 K 线。
