@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/cache/
+.env
+.env.*
+*.log
+outputs/*.json
+
+# 本地凭据（切勿提交）
+data/credentials.json
+!.env.example
+
+# 项目报告文档不纳入仓库
+outputs/*.docx

@@ -1,0 +1,65 @@
+---
+name: ths-finance-agent
+description: AI+金融投顾助手（同花顺行情）。数据源为同花顺官方 Financial-API（需 HITHINK_FINANCE_API_KEY）优先、公开日K接口兜底；获取 A 股日K并计算 KDJ、MACD、RSI、均线，输出自选池扫描评分、单股诊断、每日复盘与策略回测，另提供本地网页版对话助手。当用户问A股行情、技术指标、自选股扫描/复盘、KDJ/MACD信号或策略回测时使用。
+---
+
+# 同花顺 AI 投顾助手（Agent Skill）
+
+把自然语言请求变成可复现的取数 → 指标计算 → 规则评分 → 报告/回测流程；同一套引擎提供 CLI 与本地网页版。
+
+## 何时使用
+
+- 用户问「贵州茅台/600519 现在技术面怎么样」「帮我看下这三只票」
+- 用户说「扫描我的自选股」「今天行情复盘」「KDJ/MACD 有没有金叉」
+- 用户想「回测 MACD 金叉 / KDJ+MACD 共振规则」
+- 用户想在浏览器里用对话式投顾助手（网页版）
+
+不适用：港股/美股/BTC/黄金、分钟级行情、财务估值、新闻公告、自动下单。
+
+## 运行方式
+
+脚本目录：`D:/work/个人/ths-finance-agent`，纯标准库，使用宿主注入的 `$TENCENT_DOCX_PYTHON` 或 `python` 执行。
+
+```bash
+cd "D:/work/个人/ths-finance-agent"
+python app.py                                           # 启动网页版 http://127.0.0.1:8770
+python agent.py scan                                    # 自选池扫描（8只，评分降序）
+python agent.py analyze 600519                          # 单股诊断（可传 600519/600519.SH/sz000858）
+python agent.py report                                  # 每日复盘（温度/重点观察/风险清单）
+python agent.py backtest                                # 近1200交易日回测（MACD金叉 vs KDJ+MACD共振）
+python agent.py selftest                                # 4 项离线自检
+python agent.py analyze 600519 --provider official      # 强制官方接口
+python agent.py scan --symbols 600519,300750 --refresh
+```
+
+- **数据源**：`auto`（默认）有 `HITHINK_FINANCE_API_KEY` 时走官方 Financial-API，失败自动降级公开日 K 接口并标注原因；无 Key 直接走公开日 K 接口。`THS_PROVIDER=official|public` 可强制指定。仅要求「必须用官方数据」且无 Key 时，如实报告「未配置 HITHINK_FINANCE_API_KEY」，不要假装用了官方接口。
+- **Key 配置**：项目根目录 `.env` 写 `HITHINK_FINANCE_API_KEY=...`（见 `.env.example`），或环境变量；页面只显示脱敏提示。
+- **输出**：CLI 的 Markdown 报告写入 `outputs/`；网页版在页面渲染评分环、K线图、指标卡片与明细表。
+- **网页版接口**：`GET /`、`GET /api/status`、`GET /api/search?q=`、`POST /api/chat`、`POST /api/analyze`、`POST /api/scan`、`POST /api/report`、`POST /api/backtest`；支持 `/?q=分析贵州茅台` 直达提问。
+
+## 自然语言路由
+
+| 用户意图 | 网页版 | CLI 命令 | 回复结构 |
+|---|---|---|---|
+| 看某只票 | `POST /api/analyze` 或对话 | `analyze <代码>` | 结论速览（评分/评级/信号）→ 指标依据（趋势/MACD/KDJ/RSI/量能）→ 风险提示 |
+| 扫一遍关注列表 | 对话「扫描我的自选股」 | `scan` | 按评分排序的表格 + 统计 + 风险清单 |
+| 今日复盘/市场温度 | 对话「今天行情复盘」 | `report` | 自选池涨跌家数 + 评分前 2 重点观察 + 风险清单 |
+| 策略回测 | 对话「回测 MACD 金叉策略」 | `backtest` | 样本口径 + 汇总（平均年化/回撤/跑赢比例）+ 结论与局限 |
+
+## 表达纪律（必须遵守）
+
+1. **先给数据日期与来源**：「数据截至 YYYY-MM-DD 收盘，来源同花顺官方 Financial-API（或公开日K接口）」；不要假装实时。
+2. **区分事实与判断**：指标数值、评分是规则计算结果；「偏强/偏弱」只是规则标签，不是涨跌预测。
+3. **不荐股、不承诺收益、不给确定性买卖点**；用「观察」「风险」「需结合基本面/大盘/仓位」表述。
+4. **引用报告里的真实数字**：不要编造报告未给出的价格、指标、收益或新闻；数据缺失时直说抓取失败/无数据；官方接口不含换手率，显示「接口未提供」。
+5. **回测结论要实话实说**：说明手续费假设、仅做多、样本范围与局限；不得把回测年化包装成未来收益；结论必须与跑赢组数一致。
+6. 仅用于个人学习研究。
+
+## 核心口径
+
+- MACD(12,26,9)：EMA12-EMA26=DIF；DEA=EMA(DIF,9)；柱=2×(DIF-DEA)。
+- KDJ(9,3,3)：RSV=(C-LLV9)/(HHV9-LLV9)×100；K=2/3·Kprev+1/3·RSV；D=2/3·Dprev+1/3·K；J=3K-2D。
+- 评分（0–100）：趋势结构 30 + MACD 25 + KDJ 20 + RSI 10 + 量能 15；区间 ≥75 强势关注、≥60 偏多观察、≥45 中性、≥30 偏弱、<30 弱势回避。
+- 回测：信号按当日收盘计算、**次日开盘成交**；单边费率 0.06%；仅做多、满仓单标的；不含涨跌停/停牌/税费细节。
+- 官方日 K 取 `interval=1d&adjust=forward`（前复权，近 6 年窗口后截取近 1200 根）；公开接口日 K 默认口径。
+- 盘中口径：剔除当日未收盘 K 线，统一按上一交易日收盘口径。
