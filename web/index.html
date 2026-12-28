@@ -219,6 +219,13 @@
   .card-foot{border-top:1px dashed var(--line);padding:10px 20px;font-size:11.5px;color:var(--ink-3);display:flex;justify-content:space-between;gap:6px 16px;flex-wrap:wrap;line-height:1.6}
   .warn-line{color:var(--amber);font-size:11.5px;padding:0 20px 10px;line-height:1.6}
 
+  /* Agent trace */
+  .agent-trace{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:11.5px;color:var(--ink-3);padding:0 2px}
+  .agent-trace .st{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);background:var(--surface-2);padding:2px 8px;border-radius:999px;color:var(--ink-2);max-width:100%}
+  .agent-trace .st b{color:var(--navy);font-weight:650}
+  .agent-trace .st.fail{border-color:#E8C9C4;background:#FCF6F5;color:#8E3329}
+  .agent-trace .st.fail b{color:#8E3329}
+
   /* Tables */
   .table-wrap{padding:6px 12px 14px;overflow-x:auto}
   table.tbl{width:100%;border-collapse:collapse;font-size:13px}
@@ -345,6 +352,10 @@
         <span class="src-k">数据源</span>
         <span class="src-v"><span class="dot" id="srcDot"></span><span id="srcName">检测中…</span></span>
       </div>
+      <div class="src-row" style="margin-top:8px">
+        <span class="src-k">模型</span>
+        <span class="src-v"><span class="dot" id="llmDot"></span><span id="llmName">检测中…</span></span>
+      </div>
       <div class="src-note" id="srcNote">正在读取本地配置</div>
     </div>
 
@@ -427,7 +438,7 @@
 (function(){
   "use strict";
 
-  const STATE = { status: null, busy: false, latestDate: null };
+  const STATE = { status: null, busy: false, latestDate: null, history: [] };
   const feed = document.getElementById('feed');
   const feedInner = document.getElementById('feedInner');
   const input = document.getElementById('input');
@@ -798,7 +809,9 @@
   function appendLoading(){
     const wrap = document.createElement('div');
     wrap.className = 'msg-assistant loading-row';
-    wrap.innerHTML = `<div class="avatar">THS</div><div class="assistant-body"><div class="loading"><i></i><i></i><i></i><span>正在取数、计算指标并生成报告…</span></div></div>`;
+    const llmOn = !!(STATE.status && STATE.status.llm && STATE.status.llm.configured);
+    const tip = llmOn ? 'Agent 正在理解问题并调用工具…' : '正在取数、计算指标并生成报告…';
+    wrap.innerHTML = `<div class="avatar">THS</div><div class="assistant-body"><div class="loading"><i></i><i></i><i></i><span>${tip}</span></div></div>`;
     feedInner.appendChild(wrap);
     scrollToBottom();
     return wrap;
@@ -848,9 +861,60 @@
     else if (r.intent === 'scan') html = scanCard(r.data);
     else if (r.intent === 'report') html = reportCard(r.data);
     else if (r.intent === 'backtest') html = backtestCard(r.data);
+    else if (r.intent === 'agent') { html = agentResult(r.data); if ((r.data.cards || []).some(c => c.type === 'watchlist')) refreshStatus(); }
     else if (r.intent === 'watchlist') { html = watchlistCard(r.data); refreshStatus(); }
     else html = helpCard(r.data || {});
     return appendAssistant(html, resp.summary || '');
+  }
+
+  const TOOL_LABELS = {search_stock:'检索标的', analyze_stock:'单股诊断', compare_stocks:'多股对比', scan_watchlist:'自选池扫描', get_daily_report:'每日复盘', backtest_strategies:'策略回测', get_watchlist:'读取自选池', add_watchlist:'加入自选', remove_watchlist:'移出自选'};
+
+  function agentTrace(steps){
+    if (!steps || !steps.length) return '';
+    const chips = steps.map(s => `<span class="st ${s.ok ? '' : 'fail'}" title="${esc(JSON.stringify(s.args || {}))}"><b>${s.step}</b>${esc(TOOL_LABELS[s.tool] || s.tool)}${s.brief ? ' · ' + esc(s.brief) : ''}</span>`).join('');
+    return `<div class="agent-trace"><span>工具调用</span>${chips}</div>`;
+  }
+
+  const CARD_RENDERERS = {analyze: d => analyzeCard(d), scan: d => scanCard(d), report: d => reportCard(d), backtest: d => backtestCard(d), compare: d => compareCard(d), watchlist: d => watchlistCard(d)};
+
+  function agentResult(d){
+    const cardsHtml = (d.cards || []).map(c => (CARD_RENDERERS[c.type] || (() => ''))(c.data)).join('');
+    return agentTrace(d.steps) + cardsHtml;
+  }
+
+  function compareCard(d){
+    const rows = d.rows || [];
+    if (!rows.length) return '';
+    const trs = rows.map(r => `<tr class="clickable" data-code="${esc(r.code)}" data-name="${esc(r.name)}">
+      <td class="name-cell"><span class="n">${esc(r.name)}</span><span class="c">${esc(r.thscode)}</span></td>
+      <td class="num">${num(r.close)}</td>
+      <td class="num ${dir(r.chg_pct)}">${pct(r.chg_pct)}</td>
+      <td class="num ${dir(r.chg5)}">${pct(r.chg5)}</td>
+      <td class="num ${dir(r.chg20)}">${pct(r.chg20)}</td>
+      <td><div class="score-cell"><span class="sv" style="color:${scoreColor(r.score)}">${r.score}</span><span class="score-track"><span class="score-fill" style="width:${r.score}%;background:${scoreColor(r.score)}"></span></span></div></td>
+      <td>${ratingPill(r.rating, r.score)}</td>
+      <td class="num">${num(r.rsi14, 1)}</td>
+      <td class="tagcell">${(r.signals || []).map(x => `<span class="tag-inline">${esc(x)}</span>`).join('')}${(r.risks || []).slice(0,1).map(x => `<span class="tag-inline r">${esc(x)}</span>`).join('') || (r.signals && r.signals.length ? '' : '<span class="muted">—</span>')}</td>
+    </tr>`).join('');
+    const date = rows[0].date;
+    const providers = Array.from(new Set(rows.map(r => r.provider)));
+    return `<div class="card">
+      <div class="card-head">
+        <div><div class="eyebrow">多股对比 · 同一交易日</div><div class="h-row"><h3>${rows.map(r => esc(r.name)).join(' vs ')}</h3><span class="date-chip">${dateFmt(date)} 收盘</span></div></div>
+        <div class="badges">${providers.map(p => `<span class="pill ghost">${provLabel(p)}</span>`).join('')}</div>
+      </div>
+      <div class="table-wrap">
+        <table class="tbl">
+          <thead><tr><th>标的</th><th class="num">收盘</th><th class="num">涨跌</th><th class="num">近5日</th><th class="num">近20日</th><th>评分</th><th>评级</th><th class="num">RSI14</th><th>信号 / 风险</th></tr></thead>
+          <tbody>${trs}</tbody>
+        </table>
+      </div>
+      ${(d.errors && d.errors.length) ? `<div class="warn-line">部分标的失败：${esc(d.errors.map(e => e.symbol + ' ' + e.error).join('；'))}</div>` : ''}
+      <div class="card-foot">
+        <span>数据截至 ${dateFmt(date)} 收盘 · 点击任意行查看单股完整诊断</span>
+        <span>评分只描述当前趋势与动量的相对强度，不是涨跌预测</span>
+      </div>
+    </div>`;
   }
 
   async function sendMessage(text, opts){
@@ -863,11 +927,16 @@
     try {
       const resp = await api('/api/chat', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({message: text, refresh: !!opts.refresh})
+        body: JSON.stringify({message: text, refresh: !!opts.refresh, history: STATE.history.slice(-10)})
       });
       loading.remove();
       renderIntent(resp);
       updateTopbar(resp);
+      if (resp.summary) {
+        STATE.history.push({role: 'user', content: text});
+        STATE.history.push({role: 'assistant', content: resp.summary});
+        if (STATE.history.length > 20) STATE.history = STATE.history.slice(-20);
+      }
     } catch (err) {
       loading.remove();
       appendAssistant(errorCard(err.message), '');
@@ -926,6 +995,17 @@
       note.textContent = '未配置官方 API Key，当前使用公开日 K 接口兜底。在项目根目录 .env 中配置 HITHINK_FINANCE_API_KEY 后自动切换官方接口。';
     }
     renderProviderPill(st);
+
+    const llm = st.llm || {};
+    const llmDot = document.getElementById('llmDot');
+    const llmName = document.getElementById('llmName');
+    if (llm.configured) {
+      llmDot.className = 'dot ok';
+      llmName.textContent = llm.model || '已配置';
+    } else {
+      llmDot.className = 'dot';
+      llmName.textContent = '未配置 · 规则路由';
+    }
 
     const wl = st.watchlist || [];
     document.getElementById('watchCount').textContent = wl.length ? '· ' + wl.length : '';

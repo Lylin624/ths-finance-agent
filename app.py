@@ -39,6 +39,7 @@ if str(BASE_DIR) not in sys.path:
 
 from agent import analyze_block, load_watchlist, prepare  # noqa: E402
 from backtest import run_backtest as run_strategy_backtest  # noqa: E402
+import llm_agent  # noqa: E402
 from ths_client import (  # noqa: E402
     SOURCE_OFFICIAL,
     SOURCE_PUBLIC,
@@ -183,6 +184,7 @@ def _provider_status() -> Dict[str, Any]:
         "needs_key": mode != "public" and not configured,
         "key_hint": mask_key(key),
         "source_labels": {"official": SOURCE_OFFICIAL, "public": SOURCE_PUBLIC},
+        "llm": llm_agent.public_status(),
     }
 
 
@@ -466,6 +468,8 @@ def route_message(message: str, refresh: bool = False) -> Dict[str, Any]:
 
 def chat_summary(resp: Dict[str, Any]) -> str:
     intent, d = resp["intent"], resp["data"]
+    if intent == "agent":
+        return d.get("answer", "")
     if intent == "analyze":
         lt, ev = d["latest"], d["eval"]
         sig = "；".join(ev["signals"]) if ev["signals"] else "暂无明确交叉/突破信号"
@@ -495,6 +499,152 @@ def chat_summary(resp: Dict[str, Any]) -> str:
             return "没有可用的回测样本。"
         return f"共 {a['groups']} 组回测（信号次日开盘成交，单边费率 0.06%）：平均年化 {a['avg_annualized']:+.2f}%，平均最大回撤 {a['avg_max_drawdown']:.2f}%，跑赢买入持有 {a['beat_count']}/{a['total_groups']}。{d['verdict']}"
     return d.get("message", "")
+
+
+# --------------------------------------------------------------------------
+# LLM Agent：模型规划 + 确定性工具
+# --------------------------------------------------------------------------
+
+AGENT_SYSTEM_PROMPT = """你是「同花顺 AI 投顾助手」里的投研 Agent，服务个人投资者做 A 股技术面研究和复盘。当前日期：{today}。
+
+工作方式：
+1. 用户提到股票时先确认标的。名字不确定或不在常见列表时，先调用 search_stock 查代码；拿到代码或名称后调用 analyze_stock 取数据。
+2. 对比两只或多只股票的强弱用 compare_stocks；扫自选池用 scan_watchlist；每日复盘用 get_daily_report；回测用 backtest_strategies；查看或增删自选池用 get_watchlist / add_watchlist / remove_watchlist。
+3. 所有价格、指标、评分、收益数字必须来自工具返回，绝不自己估算或编造；工具报错就如实说明没取到数据及原因。
+4. 用中文回答，先给结论再给依据，控制在 150 到 350 字。必须写明数据日期和数据源（例如：数据截至 2026-12-25 收盘，来源同花顺官方 Financial-API，前复权）。官方历史数据没有换手率时不要补数字。
+5. 只做技术面观察：不荐股、不承诺收益、不给确定买卖点、不做自动交易。评分是规则计算的结果，不是涨跌预测；要明确提示工具给出的风险（如 KDJ 超买、跌破 MA20、回测回撤大）。
+6. 回测结论必须和跑赢组数一致，如实说明手续费假设与局限。不要编造基本面、新闻、公告或研报内容。
+7. 不要向用户输出 JSON、工具名或调用参数，只输出面向用户的自然语言回答；系统会自动把工具生成的图表卡片展示在回答下方。"""
+
+AGENT_TOOLS = [
+    {"type": "function", "function": {
+        "name": "search_stock", "description": "按股票名称、简称或代码检索 A 股，返回候选代码与名称。用户提到的股票名不常见或不确定时先调用。",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "股票名称或代码关键词，如 恒宝股份、002104、茅台"}}, "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "analyze_stock", "description": "单股技术面诊断：取最近 1200 个交易日日 K，计算均线、MACD、KDJ、RSI、量能，输出 0 到 100 规则评分、加减分理由、信号与风险。",
+        "parameters": {"type": "object", "properties": {"symbol": {"type": "string", "description": "6 位股票代码或股票名称"}}, "required": ["symbol"]}}},
+    {"type": "function", "function": {
+        "name": "compare_stocks", "description": "对比 2 到 5 只股票同一交易日表现：涨跌幅、近 5 日/近 20 日涨幅、技术面评分与评级、信号与风险。用户问谁更强、对比一下时使用。",
+        "parameters": {"type": "object", "properties": {"symbols": {"type": "array", "items": {"type": "string"}, "description": "股票代码或名称列表，2 到 5 只"}}, "required": ["symbols"]}}},
+    {"type": "function", "function": {
+        "name": "scan_watchlist", "description": "扫描当前自选观察池全部股票：逐只取数评分并按评分降序返回，附上涨下跌家数与风险信号。",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "get_daily_report", "description": "生成自选池每日复盘：温度（上涨/下跌、平均分）、评分前 2 重点观察、规则触发的风险清单。",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "backtest_strategies", "description": "用自选池近 1200 个交易日做策略回测：信号日收盘计算、次日开盘成交、单边费率 0.06%，对比买入持有。",
+        "parameters": {"type": "object", "properties": {"strategies": {"type": "array", "items": {"type": "string", "enum": ["macd_cross", "resonance"]}, "description": "可选：macd_cross=MACD 金叉；resonance=KDJ+MACD 共振。不传则两个都跑"}}}}},
+    {"type": "function", "function": {
+        "name": "get_watchlist", "description": "读取当前自选观察池列表。",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "add_watchlist", "description": "把一只 A 股加入自选观察池（写回 watchlist.json）。",
+        "parameters": {"type": "object", "properties": {"symbol": {"type": "string", "description": "股票代码或名称"}}, "required": ["symbol"]}}},
+    {"type": "function", "function": {
+        "name": "remove_watchlist", "description": "把一只 A 股从自选观察池移除（写回 watchlist.json）。",
+        "parameters": {"type": "object", "properties": {"symbol": {"type": "string", "description": "股票代码或名称"}}, "required": ["symbol"]}}},
+]
+
+
+def _condense_stock(d: Dict[str, Any]) -> Dict[str, Any]:
+    """给模型看的单股摘要：不含图表序列，控制上下文长度。"""
+    lt, ev = d["latest"], d["eval"]
+    out = {k: lt.get(k) for k in ("date", "open", "high", "low", "close", "chg_pct", "amount", "turnover", "ma5", "ma10", "ma20", "ma60", "dif", "dea", "macd_hist", "k", "d", "j", "rsi14", "support20", "resistance20")}
+    out.update({"name": d["name"], "thscode": d["thscode"], "provider": d["provider"], "adjust": d.get("adjust"), "chg5": d["chg5"], "chg20": d["chg20"], "score": ev["score"], "rating": ev["rating"], "reasons": ev["reasons"], "signals": ev["signals"], "risks": ev["risks"], "stale": d.get("stale")})
+    return out
+
+
+def agent_tool_exec(name: str, args: Dict[str, Any], ctx: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    ctx = ctx or {}
+    refresh = bool(ctx.get("refresh"))
+    if name == "search_stock":
+        q = str(args.get("query") or "").strip()
+        if not q:
+            raise ValueError("query 不能为空")
+        items = _search_symbols(q).get("items", [])[:6]
+        return {"content": {"items": items}, "cards": [], "brief": f"检索「{q}」命中 {len(items)} 个"}
+    if name == "analyze_stock":
+        sym = str(args.get("symbol") or "").strip()
+        if not sym:
+            raise ValueError("symbol 不能为空")
+        code = _resolve_symbol(sym) or sym
+        d = run_analyze(code, refresh=refresh)
+        lt, ev = d["latest"], d["eval"]
+        return {"content": _condense_stock(d), "cards": [{"type": "analyze", "data": d}],
+                "brief": f"{d['name']} {lt['date']} 收盘 {lt['close']}（{lt['chg_pct']:+.2f}%），评分 {ev['score']}（{ev['rating']}）"}
+    if name == "compare_stocks":
+        syms = args.get("symbols") or []
+        if isinstance(syms, str):
+            syms = [s.strip() for s in re.split(r"[,，\s]+", syms) if s.strip()]
+        rows, errors = [], []
+        for raw in syms[:5]:
+            try:
+                code = _resolve_symbol(str(raw)) or str(raw)
+                d = run_analyze(code, refresh=refresh)
+                lt, ev = d["latest"], d["eval"]
+                rows.append({"name": d["name"], "code": d["code"], "thscode": d["thscode"], "date": lt["date"], "close": lt["close"], "chg_pct": lt["chg_pct"], "chg5": d["chg5"], "chg20": d["chg20"], "score": ev["score"], "rating": ev["rating"], "rsi14": lt["rsi14"], "turnover": lt["turnover"], "signals": ev["signals"], "risks": ev["risks"], "reasons": ev["reasons"], "provider": d["provider"], "stale": d.get("stale")})
+            except Exception as exc:
+                errors.append({"symbol": str(raw), "error": str(exc)})
+        payload = {"rows": rows, "errors": errors}
+        brief_rows = [{k: r[k] for k in ("name", "thscode", "date", "close", "chg_pct", "chg5", "chg20", "score", "rating", "rsi14", "signals", "risks", "provider")} for r in rows]
+        return {"content": {"stocks": brief_rows, "errors": errors},
+                "cards": [{"type": "compare", "data": payload}] if rows else [],
+                "brief": f"对比 {len(rows)} 只" + (f"，{len(errors)} 只失败" if errors else "")}
+    if name == "scan_watchlist":
+        d = run_scan(refresh=refresh)
+        items = [{"code": r["code"], "name": r["name"], "close": r["latest"]["close"], "chg_pct": r["latest"]["chg_pct"], "score": r["score"], "rating": r["rating"], "signals": r["signals"], "risks": r["risks"], "stale": r.get("stale")} for r in d["results"]]
+        return {"content": {"latest_date": d["latest_date"], "count": d["count"], "ups": d["ups"], "downs": d["downs"], "avg_score": d["avg_score"], "items": items, "errors": d["errors"]},
+                "cards": [{"type": "scan", "data": d}], "brief": f"{d['count']} 只：涨 {d['ups']} / 跌 {d['downs']}，平均 {d['avg_score']} 分"}
+    if name == "get_daily_report":
+        d = run_report(refresh=refresh)
+        top = [{"name": x["name"], "score": x["eval"]["score"], "rating": x["eval"]["rating"], "signals": x["eval"]["signals"], "risks": x["eval"]["risks"]} for x in d["top"]]
+        return {"content": {"latest_date": d["latest_date"], "count": d["count"], "ups": d["ups"], "downs": d["downs"], "avg_score": d["avg_score"], "top": top, "risks": d["risks"][:12], "errors": d["errors"]},
+                "cards": [{"type": "report", "data": d}], "brief": f"{d['count']} 只：涨 {d['ups']} / 跌 {d['downs']}，风险提示 {len(d['risks'])} 条"}
+    if name == "backtest_strategies":
+        strats = args.get("strategies")
+        if isinstance(strats, str):
+            strats = [x.strip() for x in strats.split(",") if x.strip()]
+        d = run_backtest(refresh=refresh, strategies=strats)
+        rows = [{k: r[k] for k in ("name", "code", "strategy", "strategy_label", "trades", "win_rate", "total_return", "annualized_return", "max_drawdown", "buy_hold_annualized", "excess_vs_buy_hold_annual")} for r in d["rows"]]
+        return {"content": {"agg": d["agg"], "verdict": d["verdict"], "rows": rows, "assumptions": d["assumptions"]},
+                "cards": [{"type": "backtest", "data": d}], "brief": f"{d['agg']['groups']} 组：平均年化 {d['agg']['avg_annualized']}%，跑赢 {d['agg']['beat_count']}/{d['agg']['total_groups']}"}
+    if name == "get_watchlist":
+        wl = load_watchlist()
+        return {"content": {"watchlist": wl}, "cards": [], "brief": f"自选池 {len(wl)} 只"}
+    if name == "add_watchlist":
+        sym = str(args.get("symbol") or "").strip()
+        if not sym:
+            raise ValueError("symbol 不能为空")
+        d = watchlist_add(sym)
+        return {"content": {"added": d["added"], "item": d["item"], "watchlist": d["watchlist"]},
+                "cards": [{"type": "watchlist", "data": d}], "brief": f"{'已加入' if d['added'] else '已在池中'} {d['item']['name']}（{d['item']['code']}）"}
+    if name == "remove_watchlist":
+        sym = str(args.get("symbol") or "").strip()
+        if not sym:
+            raise ValueError("symbol 不能为空")
+        d = watchlist_remove(sym)
+        return {"content": {"removed": d["removed"], "watchlist": d["watchlist"]},
+                "cards": [{"type": "watchlist", "data": d}], "brief": f"已移除 {d['removed']['name']}（{d['removed']['code']}）"}
+    raise ValueError(f"未知工具：{name}")
+
+
+def agent_chat(message: str, history: List[Dict[str, Any]] | None = None, refresh: bool = False) -> Dict[str, Any]:
+    cfg = llm_agent.get_config()
+    if not cfg["configured"]:
+        raise llm_agent.LLMError("未配置 LLM_API_KEY")
+    prompt = AGENT_SYSTEM_PROMPT.replace("{today}", datetime.now().strftime("%Y-%m-%d"))
+    msgs: List[Dict[str, Any]] = [{"role": "system", "content": prompt}]
+    for h in (history or [])[-10:]:
+        if not isinstance(h, dict):
+            continue
+        role, content = h.get("role"), str(h.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            msgs.append({"role": role, "content": content[:1500]})
+    msgs.append({"role": "user", "content": message})
+    res = llm_agent.run_agent(msgs, AGENT_TOOLS, lambda n, a: agent_tool_exec(n, a, {"refresh": refresh}), cfg, max_steps=6)
+    answer = res["answer"] or "（模型没有返回文字回答，请看下方工具结果。）"
+    return {"intent": "agent", "title": "Agent 回答", "data": {"answer": answer, "steps": res["trace"], "cards": res["cards"], "model": cfg["model"]}}
 
 
 # --------------------------------------------------------------------------
@@ -572,8 +722,22 @@ class Handler(BaseHTTPRequestHandler):
             refresh = bool(body.get("refresh"))
             if path == "/api/chat":
                 message = str(body.get("message", ""))
-                resp = route_message(message, refresh=refresh)
+                if not message.strip():
+                    raise ValueError("请输入你的问题，例如：分析贵州茅台")
+                history = body.get("history") if isinstance(body.get("history"), list) else []
+                agent_error = None
+                if llm_agent.is_configured():
+                    try:
+                        resp = agent_chat(message, history, refresh=refresh)
+                    except llm_agent.LLMError as exc:
+                        agent_error = str(exc)
+                        resp = route_message(message, refresh=refresh)
+                else:
+                    resp = route_message(message, refresh=refresh)
                 resp["summary"] = chat_summary(resp)
+                if agent_error:
+                    resp["agent_error"] = agent_error
+                    resp["summary"] = f"（Agent 模型暂时不可用，已退回规则路由：{agent_error}）\n" + resp["summary"]
                 self._json({"ok": True, "data": resp, "meta": self._meta(resp.get("data"))})
                 return
             if path == "/api/analyze":
