@@ -833,7 +833,15 @@
     else if (intent === 'backtest') crumb.textContent = '策略回测 · 次日开盘成交口径';
     const d = resp.data && resp.data.data;
     if (d) {
-      const ld = d.latest_date || (d.latest && d.latest.date) || (d.rows && d.rows[0] && d.rows[0].period && d.rows[0].period.end) || null;
+      let ld = d.latest_date || (d.latest && d.latest.date) || (d.rows && d.rows[0] && d.rows[0].period && d.rows[0].period.end) || null;
+      if (!ld && d.cards) {
+        for (const c of d.cards) {
+          if (c.type === 'compare' && c.data.rows && c.data.rows[0]) { ld = c.data.rows[0].date; break; }
+          if (c.type === 'analyze' && c.data.latest) { ld = c.data.latest.date; break; }
+          if ((c.type === 'scan' || c.type === 'report') && c.data.latest_date) { ld = c.data.latest_date; break; }
+          if (c.type === 'backtest' && c.data.rows && c.data.rows[0]) { ld = c.data.rows[0].period.end; break; }
+        }
+      }
       if (ld) { STATE.latestDate = ld; document.getElementById('datePillText').textContent = '数据截至 ' + dateFmt(ld); }
     }
     if (meta.provider_status) renderProviderPill(meta.provider_status);
@@ -861,10 +869,11 @@
     else if (r.intent === 'scan') html = scanCard(r.data);
     else if (r.intent === 'report') html = reportCard(r.data);
     else if (r.intent === 'backtest') html = backtestCard(r.data);
+    else if (r.intent === 'compare') html = compareCard(r.data);
     else if (r.intent === 'agent') { html = agentResult(r.data); if ((r.data.cards || []).some(c => c.type === 'watchlist')) refreshStatus(); }
     else if (r.intent === 'watchlist') { html = watchlistCard(r.data); refreshStatus(); }
     else html = helpCard(r.data || {});
-    return appendAssistant(html, resp.summary || '');
+    return appendAssistant(html, r.summary || '');
   }
 
   const TOOL_LABELS = {search_stock:'检索标的', analyze_stock:'单股诊断', compare_stocks:'多股对比', scan_watchlist:'自选池扫描', get_daily_report:'每日复盘', backtest_strategies:'策略回测', get_watchlist:'读取自选池', add_watchlist:'加入自选', remove_watchlist:'移出自选'};
@@ -932,9 +941,10 @@
       loading.remove();
       renderIntent(resp);
       updateTopbar(resp);
-      if (resp.summary) {
+      const summary = resp.data && resp.data.summary;
+      if (summary) {
         STATE.history.push({role: 'user', content: text});
-        STATE.history.push({role: 'assistant', content: resp.summary});
+        STATE.history.push({role: 'assistant', content: summary});
         if (STATE.history.length > 20) STATE.history = STATE.history.slice(-20);
       }
     } catch (err) {

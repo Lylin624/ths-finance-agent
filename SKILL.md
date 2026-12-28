@@ -35,7 +35,7 @@ python agent.py scan --symbols 600519,300750 --refresh
 - 数据源：`auto`（默认）下，有 `HITHINK_FINANCE_API_KEY` 就走官方 Financial-API，官方调用失败自动降级到公开日 K 接口并写明原因；没 Key 直接用公开日 K 接口。`THS_PROVIDER=official|public` 可以强制指定。用户明确要求用官方数据但没配 Key 时，直接说「未配置 HITHINK_FINANCE_API_KEY」，不要假装走的是官方接口。
 - Key 配置：在项目根目录 `.env` 里写 `HITHINK_FINANCE_API_KEY=...`（格式见 `.env.example`），或者用环境变量。页面上只显示脱敏提示。
 - 标的识别与自选池：任意 A 股名称会先用官方检索解析成代码，再取数评分；自选池可在网页侧边栏搜索添加、点 × 移除，也可以在对话里说「把恒宝股份加入自选」「从自选股删除恒宝股份」，改动写回 `watchlist.json`。
-- Agent 模式：配置 `LLM_API_KEY` 后，对话走 `llm_agent.py` 的工具调用循环（工具：`search_stock`、`analyze_stock`、`compare_stocks`、`scan_watchlist`、`get_daily_report`、`backtest_strategies`、`get_watchlist`、`add_watchlist`、`remove_watchlist`）。模型只负责规划与解释，数字全部来自工具；未配置或调用失败时退回规则路由。
+- Agent 模式：配置 `LLM_API_KEY` 后（实测智谱 `glm-4-flash` 稳定，`LLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4`），对话走 `llm_agent.py` 的工具调用循环（工具：`search_stock`、`analyze_stock`、`compare_stocks`、`scan_watchlist`、`get_daily_report`、`backtest_strategies`、`get_watchlist`、`add_watchlist`、`remove_watchlist`）。模型只负责规划与解释，数字全部来自工具；未配置或调用失败时退回规则路由。
 - 输出：CLI 把 Markdown 报告写到 `outputs/`；网页版直接渲染评分环、K 线图、指标卡片和明细表。
 - 网页版接口：`GET /`、`GET /api/status`、`GET /api/search?q=`、`POST /api/chat`、`POST /api/analyze`、`POST /api/scan`、`POST /api/report`、`POST /api/backtest`，另外支持 `/?q=分析贵州茅台` 直达提问。
 

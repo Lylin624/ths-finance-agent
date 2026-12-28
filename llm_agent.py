@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -82,7 +83,7 @@ def _endpoint(base_url: str) -> str:
 
 
 def chat_completion(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]] | None, cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """单次 Chat Completions 调用，返回 assistant message（可能带 tool_calls）。"""
+    """单次 Chat Completions 调用，返回 assistant message（可能带 tool_calls）。429/5xx/超时自动重试 2 次。"""
     if not cfg.get("api_key"):
         raise LLMError("未配置 LLM_API_KEY")
     payload: Dict[str, Any] = {"model": cfg["model"], "messages": messages, "temperature": 0.2, "stream": False}
@@ -96,26 +97,37 @@ def chat_completion(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]] 
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {cfg['api_key']}",
                  "Accept": "application/json", "User-Agent": "ths-ai-advisor/1.0"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=cfg.get("timeout", 60)) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
-    except urllib.error.HTTPError as exc:
-        detail = ""
+    body = ""
+    last_exc: LLMError | None = None
+    for attempt in range(3):
         try:
-            raw = exc.read().decode("utf-8", errors="ignore")
-            j = json.loads(raw)
-            detail = (j.get("error") or {}).get("message") if isinstance(j, dict) else str(j)[:180]
-        except Exception:
-            detail = str(exc.reason)
-        if exc.code in (401, 403):
-            raise LLMError(f"模型接口鉴权失败（HTTP {exc.code}）：{detail or '请检查 LLM_API_KEY'}") from exc
-        if exc.code == 429:
-            raise LLMError(f"模型接口限流或额度不足（HTTP 429）：{detail}") from exc
-        raise LLMError(f"模型接口返回 HTTP {exc.code}：{detail}") from exc
-    except urllib.error.URLError as exc:
-        raise LLMError(f"连不上模型接口（{urlparse(cfg['base_url']).netloc}）：{exc.reason}") from exc
-    except TimeoutError as exc:
-        raise LLMError("模型接口超时") from exc
+            with urllib.request.urlopen(req, timeout=cfg.get("timeout", 60)) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+            last_exc = None
+            break
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                raw = exc.read().decode("utf-8", errors="ignore")
+                j = json.loads(raw)
+                detail = (j.get("error") or {}).get("message") if isinstance(j, dict) else str(j)[:180]
+            except Exception:
+                detail = str(exc.reason)
+            if exc.code == 429:
+                last_exc = LLMError(f"模型接口限流或繁忙（HTTP 429）：{detail}")
+            elif 500 <= exc.code < 600:
+                last_exc = LLMError(f"模型服务暂时异常（HTTP {exc.code}）：{detail}")
+            elif exc.code in (401, 403):
+                raise LLMError(f"模型接口鉴权失败（HTTP {exc.code}）：{detail or '请检查 LLM_API_KEY'}") from exc
+            else:
+                raise LLMError(f"模型接口返回 HTTP {exc.code}：{detail}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            last_exc = LLMError(f"模型接口连接失败或超时（{urlparse(cfg['base_url']).netloc}）：{reason}")
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
     try:
         data = json.loads(body)
         choice = (data.get("choices") or [])[0]

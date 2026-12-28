@@ -449,6 +449,19 @@ def route_message(message: str, refresh: bool = False) -> Dict[str, Any]:
         data = run_scan(refresh=refresh)
         return {"intent": "scan", "title": "自选池扫描", "data": data}
 
+    if any(k in text for k in ("对比", "比较", "谁更强", "谁更强", "谁强", "哪个更强", "哪只更强", "谁表现更好", "哪个好", "跑赢")):
+        found: List[str] = []
+        for m in re.finditer(r"(?<!\d)([0-9]{6})(?!\d)", text):
+            if m.group(1)[0] in "036" and m.group(1) not in found:
+                found.append(m.group(1))
+        for name, code in list(COMMON_STOCKS.items()) + [(w.get("name") or "", w["code"]) for w in load_watchlist()]:
+            if name and name in text and code not in found:
+                found.append(code)
+        if len(found) >= 2:
+            payload = run_compare(found[:5], refresh=refresh)
+            if payload["rows"]:
+                return {"intent": "compare", "title": "多股对比", "data": payload}
+
     symbol = _resolve_symbol(text)
     if symbol:
         try:
@@ -485,6 +498,13 @@ def chat_summary(resp: Dict[str, Any]) -> str:
         return f"已扫描 {d['count']} 只自选股（数据截至 {d['latest_date']} 收盘），上涨 {d['ups']} 只 / 下跌 {d['downs']} 只，平均 {d['avg_score']} 分。评分最高 {top['name']} {top['score']} 分（{top['rating']}），最低 {low['name']} {low['score']} 分（{low['rating']}）。评分只描述当前趋势与动量的相对强度，不是涨跌预测。"
     if intent == "report":
         return f"复盘数据截至 {d['latest_date']} 收盘：自选池 {d['count']} 只，上涨 {d['ups']} 只 / 下跌 {d['downs']} 只，平均 {d['avg_score']} 分；规则共触发 {len(d['risks'])} 条风险提示。"
+    if intent == "compare":
+        rows = d.get("rows") or []
+        if not rows:
+            return "没有取到可对比的标的。"
+        best = max(rows, key=lambda r: r["score"])
+        parts = [f"{r['name']} {r['close']:.2f}（{r['chg_pct']:+.2f}%），评分 {r['score']}（{r['rating']}）" for r in rows]
+        return f"数据截至 {rows[0]['date']} 收盘：" + "；".join(parts) + f"。按规则评分看 {best['name']} 相对更强；评分只反映当前趋势与动量，不是涨跌预测。"
     if intent == "watchlist":
         it = d.get("item") or {}
         name, code = it.get("name", ""), it.get("code", "")
@@ -512,7 +532,7 @@ AGENT_SYSTEM_PROMPT = """你是「同花顺 AI 投顾助手」里的投研 Agent
 2. 对比两只或多只股票的强弱用 compare_stocks；扫自选池用 scan_watchlist；每日复盘用 get_daily_report；回测用 backtest_strategies；查看或增删自选池用 get_watchlist / add_watchlist / remove_watchlist。
 3. 所有价格、指标、评分、收益数字必须来自工具返回，绝不自己估算或编造；工具报错就如实说明没取到数据及原因。
 4. 用中文回答，先给结论再给依据，控制在 150 到 350 字。必须写明数据日期和数据源（例如：数据截至 2026-12-25 收盘，来源同花顺官方 Financial-API，前复权）。官方历史数据没有换手率时不要补数字。
-5. 只做技术面观察：不荐股、不承诺收益、不给确定买卖点、不做自动交易。评分是规则计算的结果，不是涨跌预测；要明确提示工具给出的风险（如 KDJ 超买、跌破 MA20、回测回撤大）。
+5. 只做技术面观察：不荐股、不承诺收益、不给确定买卖点、不做自动交易。评分是规则计算的结果，不是涨跌预测；要明确提示工具给出的风险（如 KDJ 超买、跌破 MA20、回测回撤大）。自选池只数、涨跌家数、平均分等数字一律使用工具返回的 count、ups、downs、avg_score 字段，不要自己数列表。
 6. 回测结论必须和跑赢组数一致，如实说明手续费假设与局限。不要编造基本面、新闻、公告或研报内容。
 7. 不要向用户输出 JSON、工具名或调用参数，只输出面向用户的自然语言回答；系统会自动把工具生成的图表卡片展示在回答下方。"""
 
@@ -547,6 +567,20 @@ AGENT_TOOLS = [
 ]
 
 
+def run_compare(symbols: List[str], refresh: bool = False) -> Dict[str, Any]:
+    """多股对比：逐只走单股诊断，汇总同一交易日表现。"""
+    rows, errors = [], []
+    for raw in symbols[:5]:
+        try:
+            code = _resolve_symbol(str(raw)) or str(raw)
+            d = run_analyze(code, refresh=refresh)
+            lt, ev = d["latest"], d["eval"]
+            rows.append({"name": d["name"], "code": d["code"], "thscode": d["thscode"], "date": lt["date"], "close": lt["close"], "chg_pct": lt["chg_pct"], "chg5": d["chg5"], "chg20": d["chg20"], "score": ev["score"], "rating": ev["rating"], "rsi14": lt["rsi14"], "turnover": lt["turnover"], "signals": ev["signals"], "risks": ev["risks"], "reasons": ev["reasons"], "provider": d["provider"], "stale": d.get("stale")})
+        except Exception as exc:
+            errors.append({"symbol": str(raw), "error": str(exc)})
+    return {"rows": rows, "errors": errors}
+
+
 def _condense_stock(d: Dict[str, Any]) -> Dict[str, Any]:
     """给模型看的单股摘要：不含图表序列，控制上下文长度。"""
     lt, ev = d["latest"], d["eval"]
@@ -576,19 +610,11 @@ def agent_tool_exec(name: str, args: Dict[str, Any], ctx: Dict[str, Any] | None 
     if name == "compare_stocks":
         syms = args.get("symbols") or []
         if isinstance(syms, str):
-            syms = [s.strip() for s in re.split(r"[,，\s]+", syms) if s.strip()]
-        rows, errors = [], []
-        for raw in syms[:5]:
-            try:
-                code = _resolve_symbol(str(raw)) or str(raw)
-                d = run_analyze(code, refresh=refresh)
-                lt, ev = d["latest"], d["eval"]
-                rows.append({"name": d["name"], "code": d["code"], "thscode": d["thscode"], "date": lt["date"], "close": lt["close"], "chg_pct": lt["chg_pct"], "chg5": d["chg5"], "chg20": d["chg20"], "score": ev["score"], "rating": ev["rating"], "rsi14": lt["rsi14"], "turnover": lt["turnover"], "signals": ev["signals"], "risks": ev["risks"], "reasons": ev["reasons"], "provider": d["provider"], "stale": d.get("stale")})
-            except Exception as exc:
-                errors.append({"symbol": str(raw), "error": str(exc)})
-        payload = {"rows": rows, "errors": errors}
+            syms = [x.strip() for x in re.split(r"[,，\s]+", syms) if x.strip()]
+        payload = run_compare([str(x) for x in syms], refresh=refresh)
+        rows, errors = payload["rows"], payload["errors"]
         brief_rows = [{k: r[k] for k in ("name", "thscode", "date", "close", "chg_pct", "chg5", "chg20", "score", "rating", "rsi14", "signals", "risks", "provider")} for r in rows]
-        return {"content": {"stocks": brief_rows, "errors": errors},
+        return {"content": {"stocks": brief_rows, "count": len(rows), "errors": errors},
                 "cards": [{"type": "compare", "data": payload}] if rows else [],
                 "brief": f"对比 {len(rows)} 只" + (f"，{len(errors)} 只失败" if errors else "")}
     if name == "scan_watchlist":
@@ -611,21 +637,21 @@ def agent_tool_exec(name: str, args: Dict[str, Any], ctx: Dict[str, Any] | None 
                 "cards": [{"type": "backtest", "data": d}], "brief": f"{d['agg']['groups']} 组：平均年化 {d['agg']['avg_annualized']}%，跑赢 {d['agg']['beat_count']}/{d['agg']['total_groups']}"}
     if name == "get_watchlist":
         wl = load_watchlist()
-        return {"content": {"watchlist": wl}, "cards": [], "brief": f"自选池 {len(wl)} 只"}
+        return {"content": {"watchlist": wl, "count": len(wl)}, "cards": [], "brief": f"自选池 {len(wl)} 只"}
     if name == "add_watchlist":
         sym = str(args.get("symbol") or "").strip()
         if not sym:
             raise ValueError("symbol 不能为空")
         d = watchlist_add(sym)
-        return {"content": {"added": d["added"], "item": d["item"], "watchlist": d["watchlist"]},
-                "cards": [{"type": "watchlist", "data": d}], "brief": f"{'已加入' if d['added'] else '已在池中'} {d['item']['name']}（{d['item']['code']}）"}
+        return {"content": {"added": d["added"], "item": d["item"], "count": len(d["watchlist"]), "watchlist": d["watchlist"]},
+                "cards": [{"type": "watchlist", "data": d}], "brief": f"{'已加入' if d['added'] else '已在池中'} {d['item']['name']}（{d['item']['code']}），现 {len(d['watchlist'])} 只"}
     if name == "remove_watchlist":
         sym = str(args.get("symbol") or "").strip()
         if not sym:
             raise ValueError("symbol 不能为空")
         d = watchlist_remove(sym)
-        return {"content": {"removed": d["removed"], "watchlist": d["watchlist"]},
-                "cards": [{"type": "watchlist", "data": d}], "brief": f"已移除 {d['removed']['name']}（{d['removed']['code']}）"}
+        return {"content": {"removed": d["removed"], "count": len(d["watchlist"]), "watchlist": d["watchlist"]},
+                "cards": [{"type": "watchlist", "data": d}], "brief": f"已移除 {d['removed']['name']}（{d['removed']['code']}），现 {len(d['watchlist'])} 只"}
     raise ValueError(f"未知工具：{name}")
 
 
