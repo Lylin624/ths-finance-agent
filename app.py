@@ -39,6 +39,8 @@ if str(BASE_DIR) not in sys.path:
 
 from agent import analyze_block, load_watchlist, prepare  # noqa: E402
 from backtest import run_backtest as run_strategy_backtest  # noqa: E402
+from calibration import run_calibration_stats  # noqa: E402
+from strategy import build_playbook  # noqa: E402
 import llm_agent  # noqa: E402
 from ths_client import (  # noqa: E402
     SOURCE_OFFICIAL,
@@ -50,11 +52,17 @@ from ths_client import (  # noqa: E402
     official_configured,
     official_search,
     provider_mode,
+    fetch_official_index_kline,
+    fetch_official_valuation,
 )
 
 WEB_DIR = BASE_DIR / "web"
 WATCHLIST_FILE = BASE_DIR / "watchlist.json"
 _WL_LOCK = threading.Lock()
+PROFILE_FILE = BASE_DIR / "data" / "profile.json"
+_PROFILE_LOCK = threading.Lock()
+DEFAULT_PROFILE = {"risk_preference": "平衡", "max_position_pct": 10, "holdings": []}
+BENCHMARK_INDEX = "000300.SH"
 
 # 自然语言关键词清洗：用于从一句话里抠出股票名称或代码
 NL_STOPWORDS = [
@@ -272,6 +280,175 @@ def _local_search(keyword: str) -> Dict[str, Any]:
     return {"items": items[:10], "mode": "local"}
 
 
+def load_profile() -> Dict[str, Any]:
+    profile = json.loads(json.dumps(DEFAULT_PROFILE))
+    if not PROFILE_FILE.exists():
+        return profile
+    try:
+        data = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return profile
+    if isinstance(data, dict):
+        if isinstance(data.get("risk_preference"), str) and data["risk_preference"].strip():
+            profile["risk_preference"] = data["risk_preference"].strip()
+        try:
+            cap = float(data.get("max_position_pct"))
+            if 0 < cap <= 100:
+                profile["max_position_pct"] = cap
+        except (TypeError, ValueError):
+            pass
+        if isinstance(data.get("holdings"), list):
+            profile["holdings"] = [h for h in data["holdings"] if isinstance(h, dict) and h.get("code")]
+    return profile
+
+
+def save_profile(profile: Dict[str, Any]) -> None:
+    PROFILE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROFILE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(PROFILE_FILE)
+
+
+def set_holding(symbol: str, shares: Any, cost: Any, stop_loss: Any = None) -> Dict[str, Any]:
+    code = _resolve_symbol(str(symbol)) or (normalize_symbol(str(symbol).strip())["symbol"] if re.fullmatch(r"[0-9]{6}", str(symbol).strip()) else None)
+    if not code:
+        raise ValueError(f"没找到这只 A 股：{symbol}")
+    try:
+        shares_f = float(shares)
+        cost_f = float(cost)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("shares 和 cost 必须是数字") from exc
+    if shares_f <= 0 or cost_f <= 0:
+        raise ValueError("持股数量和成本必须大于 0")
+    stop_f = None
+    if stop_loss is not None and str(stop_loss).strip() != "":
+        try:
+            stop_f = float(stop_loss)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("stop_loss 必须是数字") from exc
+        if stop_f <= 0:
+            raise ValueError("止损价必须大于 0")
+    item = {"code": code, "name": _watchlist_name_for(code), "shares": shares_f, "cost": cost_f, "stop_loss": stop_f, "updated": datetime.now().strftime("%Y-%m-%d")}
+    with _PROFILE_LOCK:
+        profile = load_profile()
+        holdings = [h for h in profile["holdings"] if h.get("code") != code]
+        holdings.append(item)
+        profile["holdings"] = holdings
+        save_profile(profile)
+    return {"holding": item, "profile": profile}
+
+
+def remove_holding(symbol: str) -> Dict[str, Any]:
+    code = _resolve_symbol(str(symbol))
+    with _PROFILE_LOCK:
+        profile = load_profile()
+        target = None
+        if code:
+            target = next((h for h in profile["holdings"] if h.get("code") == code), None)
+        if target is None:
+            key = _extract_keyword(str(symbol)) or str(symbol)
+            target = next((h for h in profile["holdings"] if key and key in (h.get("name") or "")), None)
+        if target is None:
+            raise ValueError(f"持仓里没有找到「{symbol}」")
+        profile["holdings"] = [h for h in profile["holdings"] if h.get("code") != target.get("code")]
+        save_profile(profile)
+    return {"removed": target, "profile": profile}
+
+
+def _market_context(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """用沪深 300 做基准：指数所处趋势 + 个股相对基准的 5 日/20 日超额。"""
+    idx = fetch_official_index_kline(BENCHMARK_INDEX, bars=120)
+    closes = [r["close"] for r in idx["rows"]]
+    if len(closes) < 21:
+        raise ThsError("基准指数日 K 数量不足")
+    last = closes[-1]
+    idx_chg = (last / closes[-2] - 1) * 100
+    idx_chg5 = (last / closes[-6] - 1) * 100
+    idx_chg20 = (last / closes[-21] - 1) * 100
+    ma20 = sum(closes[-20:]) / 20
+    ma60 = sum(closes[-60:]) / 60 if len(closes) >= 60 else None
+    if last > ma20 and (ma60 is None or last > ma60):
+        regime = "指数在 MA20 与 MA60 上方，市场环境偏强"
+    elif last > ma20:
+        regime = "指数站上 MA20，但仍在 MA60 下方，属于修复中"
+    elif ma60 is not None and last > ma60:
+        regime = "指数跌破 MA20，中期均线仍在上方，属于震荡调整"
+    else:
+        regime = "指数在 MA20 与 MA60 下方，市场环境偏弱"
+    excess5 = round(payload["chg5"] - idx_chg5, 2) if payload.get("chg5") is not None else None
+    excess20 = round(payload["chg20"] - idx_chg20, 2) if payload.get("chg20") is not None else None
+    return {
+        "benchmark": idx.get("name") or "沪深300", "thscode": BENCHMARK_INDEX, "date": idx["rows"][-1]["date"],
+        "close": round(last, 2), "chg_pct": round(idx_chg, 2), "chg5": round(idx_chg5, 2), "chg20": round(idx_chg20, 2),
+        "ma20": round(ma20, 2), "ma60": round(ma60, 2) if ma60 is not None else None,
+        "regime": regime, "excess5": excess5, "excess20": excess20,
+    }
+
+
+def holding_view(payload: Dict[str, Any]) -> Dict[str, Any] | None:
+    profile = load_profile()
+    h = next((x for x in profile["holdings"] if x.get("code") == payload.get("code")), None)
+    if not h:
+        return None
+    close = payload["latest"]["close"]
+    try:
+        shares = float(h.get("shares") or 0)
+        cost = float(h.get("cost") or 0)
+    except (TypeError, ValueError):
+        return None
+    out: Dict[str, Any] = {"shares": shares, "cost": cost, "stop_loss": h.get("stop_loss"), "updated": h.get("updated")}
+    if cost > 0:
+        out["pnl_pct"] = round((close / cost - 1) * 100, 2)
+        out["market_value"] = round(shares * close, 2)
+    if h.get("stop_loss"):
+        try:
+            stop = float(h["stop_loss"])
+            out["stop_distance_pct"] = round((close / stop - 1) * 100, 2)
+            out["stop_triggered"] = bool(close <= stop)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def _enrich_stock_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    payload.setdefault("valuation", None)
+    payload.setdefault("valuation_note", None)
+    payload.setdefault("market", None)
+    payload.setdefault("market_note", None)
+    if payload.get("provider") == "official":
+        try:
+            payload["valuation"] = fetch_official_valuation(payload["thscode"])
+        except Exception as exc:
+            payload["valuation_note"] = f"估值快照获取失败：{str(exc)[:100]}"
+        try:
+            payload["market"] = _market_context(payload)
+        except Exception as exc:
+            payload["market_note"] = f"基准指数获取失败：{str(exc)[:100]}"
+    else:
+        payload["valuation_note"] = "仅官方 Financial-API 可用（当前为公开接口）"
+        payload["market_note"] = "仅官方 Financial-API 可用（当前为公开接口）"
+    profile = load_profile()
+    payload["playbook"] = build_playbook(payload["eval"], profile.get("max_position_pct"))
+    payload["holding"] = holding_view(payload)
+    payload["profile_cap"] = profile.get("max_position_pct")
+    return payload
+
+
+def run_calibration(refresh: bool = False) -> Dict[str, Any]:
+    watch = load_watchlist()
+    stocks, errors = [], []
+    for item in watch:
+        try:
+            stocks.append(prepare(item["code"], refresh=refresh, name=item.get("name", "")))
+        except Exception as exc:
+            errors.append({"code": item["code"], "name": item.get("name", ""), "error": str(exc)})
+    stats = run_calibration_stats(stocks)
+    stats["generated_at"] = datetime.now().isoformat(timespec="seconds")
+    stats["errors"] = errors
+    stats["watchlist"] = [{"code": x["code"], "name": x["name"]} for x in stocks]
+    return stats
+
+
 def _symbols_from_body(body: Dict[str, Any]) -> List[Dict[str, str]] | None:
     raw = body.get("symbols")
     if raw is None:
@@ -287,7 +464,7 @@ def _symbols_from_body(body: Dict[str, Any]) -> List[Dict[str, str]] | None:
 
 def run_analyze(symbol: str, refresh: bool = False) -> Dict[str, Any]:
     it = prepare(symbol, refresh=refresh)
-    return _stock_payload(it)
+    return _enrich_stock_payload(_stock_payload(it))
 
 
 def run_scan(symbols: List[Dict[str, str]] | None = None, refresh: bool = False) -> Dict[str, Any]:
@@ -437,6 +614,11 @@ def route_message(message: str, refresh: bool = False) -> Dict[str, Any]:
         except ValueError as exc:
             return {"intent": "help", "title": "没有在自选池里找到", "data": {"message": str(exc), "examples": ["扫描我的自选股"]}}
 
+    if any(k in text for k in ("校准", "评分有效", "评分有没有用", "评分准不准", "评分准吗", "评分有区分度")):
+        return {"intent": "calibration", "title": "评分有效性校准", "data": run_calibration(refresh=refresh)}
+    if any(k in text for k in ("我的持仓", "我的仓位", "持仓情况", "我的成本", "我的止损")):
+        prof = load_profile()
+        return {"intent": "profile", "title": "我的持仓档案", "data": prof}
     if any(k in text for k in ("回测", "胜率", "年化", "最大回撤", "跑赢", "策略表现", "策略回测")):
         data = run_backtest(refresh=refresh)
         return {"intent": "backtest", "title": "策略回测", "data": data}
@@ -498,6 +680,16 @@ def chat_summary(resp: Dict[str, Any]) -> str:
         return f"已扫描 {d['count']} 只自选股（数据截至 {d['latest_date']} 收盘），上涨 {d['ups']} 只 / 下跌 {d['downs']} 只，平均 {d['avg_score']} 分。评分最高 {top['name']} {top['score']} 分（{top['rating']}），最低 {low['name']} {low['score']} 分（{low['rating']}）。评分只描述当前趋势与动量的相对强度，不是涨跌预测。"
     if intent == "report":
         return f"复盘数据截至 {d['latest_date']} 收盘：自选池 {d['count']} 只，上涨 {d['ups']} 只 / 下跌 {d['downs']} 只，平均 {d['avg_score']} 分；规则共触发 {len(d['risks'])} 条风险提示。"
+    if intent == "calibration":
+        sp = d.get("spread_20")
+        sp_txt = f"{sp:+.2f} 个百分点" if sp is not None else "无法计算"
+        return f"评分校准样本 {d['samples']} 个交易日：强势关注组与弱势回避组的 20 日平均收益差为 {sp_txt}。{d['verdict']}"
+    if intent == "profile":
+        hs = d.get("holdings") or []
+        if not hs:
+            return f"当前风险偏好 {d.get('risk_preference', '平衡')}，单只仓位上限 {d.get('max_position_pct', 10)}%，还没有登记持仓。"
+        parts = [f"{h.get('name', '')}（{h.get('code', '')}）{h.get('shares')} 股，成本 {h.get('cost')}" + (f"，止损 {h.get('stop_loss')}" if h.get("stop_loss") else "") for h in hs]
+        return f"当前风险偏好 {d.get('risk_preference', '平衡')}，单只仓位上限 {d.get('max_position_pct', 10)}%；持仓 {len(hs)} 只：" + "；".join(parts) + "。"
     if intent == "compare":
         rows = d.get("rows") or []
         if not rows:
@@ -534,7 +726,10 @@ AGENT_SYSTEM_PROMPT = """你是「同花顺 AI 投顾助手」里的投研 Agent
 4. 用中文回答，先给结论再给依据，控制在 150 到 350 字。必须写明数据日期和数据源（例如：数据截至 2026-12-25 收盘，来源同花顺官方 Financial-API，前复权）。官方历史数据没有换手率时不要补数字。
 5. 只做技术面观察：不荐股、不承诺收益、不给确定买卖点、不做自动交易。评分是规则计算的结果，不是涨跌预测；要明确提示工具给出的风险（如 KDJ 超买、跌破 MA20、回测回撤大）。自选池只数、涨跌家数、平均分等数字一律使用工具返回的 count、ups、downs、avg_score 字段，不要自己数列表。
 6. 回测结论必须和跑赢组数一致，如实说明手续费假设与局限。不要编造基本面、新闻、公告或研报内容。
-7. 不要向用户输出 JSON、工具名或调用参数，只输出面向用户的自然语言回答；系统会自动把工具生成的图表卡片展示在回答下方。"""
+7. 不要向用户输出 JSON、工具名或调用参数，只输出面向用户的自然语言回答；系统会自动把工具生成的图表卡片展示在回答下方。
+8. 涉及「能不能操作、怎么操作、仓位、止损、持有还是卖」时，先调用 get_user_profile 看持仓与仓位上限，再用 analyze_stock 返回的 playbook、valuation、market 字段回答。回答必须覆盖四件事：当前评分与观察级别；至少两条 playbook.conditions（含具体价位）；至少一条 playbook.invalidations；若用户持有该股，写明成本、止损价、当前价相对止损的距离和是否已跌破。严禁出现「建议加仓 / 可以加仓 / 建议减仓 / 可以买入 / 可以卖出 / 抄底 / 清仓」这类操作指令或倾向性建议，也不得说必涨、必跌、保证收益；只陈述条件与失效点，让用户自己决定。
+9. 用户告知持仓信息（代码、数量、成本、止损）时调用 set_holding；要求删除持仓时调用 remove_holding。用户问评分准不准、有没有用时调用 score_calibration，并按返回的数字如实说明区分度。
+10. 估值、相对沪深300的超额、操作框架都随 analyze_stock 一起返回；换手率缺失就写「接口未提供」。回答结尾加一句简短风险提示：评分与条件仅为规则推导，不构成买卖建议。"""
 
 AGENT_TOOLS = [
     {"type": "function", "function": {
@@ -564,6 +759,18 @@ AGENT_TOOLS = [
     {"type": "function", "function": {
         "name": "remove_watchlist", "description": "把一只 A 股从自选观察池移除（写回 watchlist.json）。",
         "parameters": {"type": "object", "properties": {"symbol": {"type": "string", "description": "股票代码或名称"}}, "required": ["symbol"]}}},
+    {"type": "function", "function": {
+        "name": "get_user_profile", "description": "读取用户档案：风险偏好、单只仓位上限、已登记持仓（代码、数量、成本、止损价）。用户问操作建议、持仓、仓位、止损或要不要卖时先调用。",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "set_holding", "description": "记录或更新用户的一笔持仓（数量、成本价、可选止损价）。用户说「我持有 100 股贵州茅台，成本 1400，止损 1300」时调用。",
+        "parameters": {"type": "object", "properties": {"symbol": {"type": "string", "description": "股票代码或名称"}, "shares": {"type": "number", "description": "持股数量（股）"}, "cost": {"type": "number", "description": "持仓成本价（元）"}, "stop_loss": {"type": "number", "description": "止损价（元），可选"}}, "required": ["symbol", "shares", "cost"]}}},
+    {"type": "function", "function": {
+        "name": "remove_holding", "description": "从持仓档案中移除一只股票。",
+        "parameters": {"type": "object", "properties": {"symbol": {"type": "string", "description": "股票代码或名称"}}, "required": ["symbol"]}}},
+    {"type": "function", "function": {
+        "name": "score_calibration", "description": "评分有效性校准：用自选池近 1200 个交易日样本，按评分分组统计未来 5 日、20 日平均收益与胜率，检验评分有没有区分度。用户问评分准不准、有没有用、靠不靠谱时调用。",
+        "parameters": {"type": "object", "properties": {}}}},
 ]
 
 
@@ -575,7 +782,9 @@ def run_compare(symbols: List[str], refresh: bool = False) -> Dict[str, Any]:
             code = _resolve_symbol(str(raw)) or str(raw)
             d = run_analyze(code, refresh=refresh)
             lt, ev = d["latest"], d["eval"]
-            rows.append({"name": d["name"], "code": d["code"], "thscode": d["thscode"], "date": lt["date"], "close": lt["close"], "chg_pct": lt["chg_pct"], "chg5": d["chg5"], "chg20": d["chg20"], "score": ev["score"], "rating": ev["rating"], "rsi14": lt["rsi14"], "turnover": lt["turnover"], "signals": ev["signals"], "risks": ev["risks"], "reasons": ev["reasons"], "provider": d["provider"], "stale": d.get("stale")})
+            val = d.get("valuation") or {}
+            mkt = d.get("market") or {}
+            rows.append({"name": d["name"], "code": d["code"], "thscode": d["thscode"], "date": lt["date"], "close": lt["close"], "chg_pct": lt["chg_pct"], "chg5": d["chg5"], "chg20": d["chg20"], "score": ev["score"], "rating": ev["rating"], "rsi14": lt["rsi14"], "turnover": lt["turnover"], "signals": ev["signals"], "risks": ev["risks"], "reasons": ev["reasons"], "provider": d["provider"], "stale": d.get("stale"), "pe_ttm": val.get("pe_ttm"), "pb_mrq": val.get("pb_mrq"), "excess20": mkt.get("excess20"), "market_regime": mkt.get("regime")})
         except Exception as exc:
             errors.append({"symbol": str(raw), "error": str(exc)})
     return {"rows": rows, "errors": errors}
@@ -585,7 +794,12 @@ def _condense_stock(d: Dict[str, Any]) -> Dict[str, Any]:
     """给模型看的单股摘要：不含图表序列，控制上下文长度。"""
     lt, ev = d["latest"], d["eval"]
     out = {k: lt.get(k) for k in ("date", "open", "high", "low", "close", "chg_pct", "amount", "turnover", "ma5", "ma10", "ma20", "ma60", "dif", "dea", "macd_hist", "k", "d", "j", "rsi14", "support20", "resistance20")}
-    out.update({"name": d["name"], "thscode": d["thscode"], "provider": d["provider"], "adjust": d.get("adjust"), "chg5": d["chg5"], "chg20": d["chg20"], "score": ev["score"], "rating": ev["rating"], "reasons": ev["reasons"], "signals": ev["signals"], "risks": ev["risks"], "stale": d.get("stale")})
+    out.update({"name": d["name"], "thscode": d["thscode"], "provider": d["provider"], "adjust": d.get("adjust"), "chg5": d.get("chg5"), "chg20": d.get("chg20"), "score": ev["score"], "rating": ev["rating"], "reasons": ev["reasons"], "signals": ev["signals"], "risks": ev["risks"], "stale": d.get("stale")})
+    val, mkt = d.get("valuation"), d.get("market")
+    out["valuation"] = {k: val.get(k) for k in ("pe_ttm", "pe_mrq", "pb_mrq", "ps_ttm", "pcf_ttm")} if val else None
+    out["market"] = {k: mkt.get(k) for k in ("benchmark", "date", "close", "chg_pct", "chg20", "excess20", "excess5", "regime")} if mkt else None
+    out["playbook"] = d.get("playbook")
+    out["holding"] = d.get("holding")
     return out
 
 
@@ -652,11 +866,46 @@ def agent_tool_exec(name: str, args: Dict[str, Any], ctx: Dict[str, Any] | None 
         d = watchlist_remove(sym)
         return {"content": {"removed": d["removed"], "count": len(d["watchlist"]), "watchlist": d["watchlist"]},
                 "cards": [{"type": "watchlist", "data": d}], "brief": f"已移除 {d['removed']['name']}（{d['removed']['code']}），现 {len(d['watchlist'])} 只"}
+    if name == "get_user_profile":
+        prof = load_profile()
+        return {"content": prof, "cards": [{"type": "profile", "data": prof}], "brief": f"持仓 {len(prof['holdings'])} 只，单只上限 {prof['max_position_pct']}%"}
+    if name == "set_holding":
+        d = set_holding(str(args.get("symbol") or ""), args.get("shares"), args.get("cost"), args.get("stop_loss"))
+        h = d["holding"]
+        return {"content": {"saved": h, "count": len(d["profile"]["holdings"]), "profile": d["profile"]}, "cards": [{"type": "profile", "data": d["profile"]}],
+                "brief": f"已记录 {h['name']}（{h['code']}）{h['shares']:g} 股，成本 {h['cost']}，止损 {h['stop_loss'] if h['stop_loss'] else '未设'}"}
+    if name == "remove_holding":
+        d = remove_holding(str(args.get("symbol") or ""))
+        return {"content": {"removed": d["removed"], "count": len(d["profile"]["holdings"]), "profile": d["profile"]}, "cards": [{"type": "profile", "data": d["profile"]}],
+                "brief": f"已移除持仓 {d['removed'].get('name', '')}（{d['removed'].get('code', '')}），现 {len(d['profile']['holdings'])} 只"}
+    if name == "score_calibration":
+        d = run_calibration(refresh=refresh)
+        brief_data = {"samples": d["samples"], "buckets": d["buckets"], "overall": d["overall"], "spread_20": d["spread_20"], "verdict": d["verdict"], "note": d["note"]}
+        return {"content": brief_data, "cards": [{"type": "calibration", "data": d}], "brief": f"{d['samples']} 个样本日，20 日强弱价差 {d['spread_20']}"}
     raise ValueError(f"未知工具：{name}")
 
 
+_COMPLIANCE_PATTERNS = [
+    r"(?:建议|可以|不妨|应该|适合)[^。；，\n]{0,6}(?:加仓|减仓|买入|卖出|抄底|清仓|满仓|上车)",
+    r"(?:加仓|减仓|买入|卖出|抄底|清仓)[^。；，\n]{0,4}(?:时机|机会|位置)",
+    r"必(?:涨|跌)", r"保证[^。；，\n]{0,4}(?:收益|盈利)",
+]
+
+
+def compliance_scan(text: str) -> List[str]:
+    """检查模型回答里是否出现倾向性的操作建议或收益承诺，返回命中的短语。"""
+    hits: List[str] = []
+    for pat in _COMPLIANCE_PATTERNS:
+        for m in re.finditer(pat, text or ""):
+            frag = m.group(0)
+            if frag not in hits:
+                hits.append(frag)
+    return hits[:5]
+
+
 def agent_chat(message: str, history: List[Dict[str, Any]] | None = None, refresh: bool = False) -> Dict[str, Any]:
-    cfg = llm_agent.get_config()
+    strong = any(k in message for k in ("对比", "比较", "操作", "建议", "策略", "回测", "为什么", "怎么", "该不该", "能买", "仓位", "持仓", "估值", "风险", "评分", "计划", "止损"))
+    cfg = llm_agent.get_config(strong=strong)
     if not cfg["configured"]:
         raise llm_agent.LLMError("未配置 LLM_API_KEY")
     prompt = AGENT_SYSTEM_PROMPT.replace("{today}", datetime.now().strftime("%Y-%m-%d"))
@@ -670,7 +919,8 @@ def agent_chat(message: str, history: List[Dict[str, Any]] | None = None, refres
     msgs.append({"role": "user", "content": message})
     res = llm_agent.run_agent(msgs, AGENT_TOOLS, lambda n, a: agent_tool_exec(n, a, {"refresh": refresh}), cfg, max_steps=6)
     answer = res["answer"] or "（模型没有返回文字回答，请看下方工具结果。）"
-    return {"intent": "agent", "title": "Agent 回答", "data": {"answer": answer, "steps": res["trace"], "cards": res["cards"], "model": cfg["model"]}}
+    warnings = compliance_scan(answer)
+    return {"intent": "agent", "title": "Agent 回答", "data": {"answer": answer, "steps": res["trace"], "cards": res["cards"], "model": cfg["model"], "model_tier": cfg.get("tier", "fast"), "compliance_warnings": warnings}}
 
 
 # --------------------------------------------------------------------------
@@ -726,6 +976,9 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 self._json({"ok": True, "data": st})
                 return
+            if path == "/api/profile":
+                self._json({"ok": True, "data": load_profile()})
+                return
             if path == "/api/search":
                 q = (parse_qs(parsed.query).get("q") or [""])[0]
                 self._json({"ok": True, "data": _search_symbols(q)})
@@ -772,6 +1025,34 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("缺少 symbol 参数")
                 data = run_analyze(symbol, refresh=refresh)
                 self._json({"ok": True, "data": data, "meta": self._meta(data)})
+                return
+            if path == "/api/calibration":
+                data = run_calibration(refresh=refresh)
+                self._json({"ok": True, "data": data, "meta": self._meta(data)})
+                return
+            if path == "/api/holding/set":
+                data = set_holding(str(body.get("symbol") or ""), body.get("shares"), body.get("cost"), body.get("stop_loss"))
+                self._json({"ok": True, "data": data, "meta": self._meta(data)})
+                return
+            if path == "/api/holding/remove":
+                data = remove_holding(str(body.get("symbol") or body.get("code") or ""))
+                self._json({"ok": True, "data": data, "meta": self._meta(data)})
+                return
+            if path == "/api/profile":
+                with _PROFILE_LOCK:
+                    prof = load_profile()
+                    if isinstance(body.get("risk_preference"), str) and body["risk_preference"].strip():
+                        prof["risk_preference"] = body["risk_preference"].strip()
+                    if body.get("max_position_pct") is not None:
+                        try:
+                            cap = float(body["max_position_pct"])
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError("max_position_pct 必须是数字") from exc
+                        if not (0 < cap <= 100):
+                            raise ValueError("max_position_pct 需在 0 到 100 之间")
+                        prof["max_position_pct"] = cap
+                    save_profile(prof)
+                self._json({"ok": True, "data": prof, "meta": self._meta(prof)})
                 return
             if path == "/api/watchlist/add":
                 sym = str(body.get("symbol") or body.get("code") or body.get("name") or "").strip()

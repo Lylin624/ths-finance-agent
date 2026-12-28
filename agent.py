@@ -283,6 +283,32 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    from app import run_calibration
+    d = run_calibration(refresh=args.refresh)
+    today = datetime.now().strftime("%Y%m%d")
+    lines = [
+        f"# 评分有效性校准｜{today}",
+        "",
+        f"样本：{d['stocks']} 只自选股，{d['samples']} 个交易日；口径：当日收盘评分 → 之后 5 / 20 个交易日收盘收益（未扣成本）",
+        "",
+        md_table(["评分档位", "分数", "样本数", "5日平均", "5日胜率", "20日平均", "20日胜率"], [
+            [b["rating"], b["score_range"], str(b["samples"]), f"{b['avg_ret_5']:+.2f}%" if b["avg_ret_5"] is not None else "—", f"{b['win_rate_5']:.1f}%" if b["win_rate_5"] is not None else "—", f"{b['avg_ret_20']:+.2f}%" if b["avg_ret_20"] is not None else "—", f"{b['win_rate_20']:.1f}%" if b["win_rate_20"] is not None else "—"]
+            for b in d["buckets"]
+        ]),
+        "",
+        f"**结论**：{d['verdict']}",
+        "",
+        f"> {d['note']}",
+    ]
+    text = "\n".join(lines) + "\n"
+    md_path = save_text(f"calibration_{today}.md", text)
+    save_json(f"calibration_{today}.json", d)
+    print(text)
+    print(f"[saved] {md_path}")
+    return 0
+
+
 def cmd_selftest(args: argparse.Namespace) -> int:
     from selftest import run_all
     ok, lines = run_all()
@@ -305,6 +331,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--refresh", action="store_true")
     sp.add_argument("--provider", choices=["auto", "official", "public"], default=None, help="数据源：auto 官方优先/未配 Key 用公开接口")
     sp.set_defaults(func=cmd_analyze)
+    sp = sub.add_parser("calibrate")
+    sp.add_argument("--refresh", action="store_true")
+    sp.set_defaults(func=cmd_calibrate)
     sp = sub.add_parser("selftest")
     sp.set_defaults(func=cmd_selftest)
     return p

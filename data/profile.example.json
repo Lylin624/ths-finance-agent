@@ -1,0 +1,7 @@
+{
+  "risk_preference": "平衡",
+  "max_position_pct": 10,
+  "holdings": [
+    {"code": "600519", "name": "贵州茅台", "shares": 100, "cost": 1400.0, "stop_loss": 1300.0, "updated": "2026-12-28"}
+  ]
+}

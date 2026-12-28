@@ -150,3 +150,67 @@ def evaluate(bars: List[Dict[str, Any]]) -> Dict[str, Any]:
             "resistance20": round(max(x["high"] for x in recent), 2),
         },
     }
+
+
+def build_playbook(ev: Dict[str, Any], max_position_pct: float | None = None) -> Dict[str, Any]:
+    """把评分、趋势、支撑压力翻译成条件式的观察/触发/失效框架。
+
+    只做规则推导，不给确定性买卖点；所有价位都来自当日的均线与 20 日支撑压力。
+    """
+    lt = ev["latest"]
+    close, ma20, ma60 = lt["close"], lt["ma20"], lt["ma60"]
+    sup, res = lt["support20"], lt["resistance20"]
+    j_val, rsi, hist = lt["j"], lt["rsi14"], lt["macd_hist"]
+    score, rating = ev["score"], ev["rating"]
+
+    action_map = {
+        "强势关注": "重点跟踪，等回踩确认，不追高",
+        "偏多观察": "列入观察，等确认信号再加关注",
+        "中性": "中性等待，暂不主动出击",
+        "偏弱": "偏弱观望，等转强条件出现",
+        "弱势回避": "弱势回避，等待趋势修复",
+    }
+    action = action_map.get(rating, "观察")
+    if score >= 60 and hist > 0:
+        stance = f"规则评分 {score}（{rating}）：趋势与动量同向，属于观察强度较高的一档；评分不是上涨概率，仍可能回撤。"
+    elif score >= 45:
+        stance = f"规则评分 {score}（{rating}）：趋势或动量只有一头成立，属于观察窗口，不是买入信号。"
+    else:
+        stance = f"规则评分 {score}（{rating}）：趋势与动量整体偏弱，优先控制风险而不是找买点。"
+
+    conditions = []
+    if close > ma20:
+        conditions.append(f"趋势维持：收盘不跌破 MA20（{ma20:.2f}），且均线保持多头排列")
+    else:
+        conditions.append(f"转强确认：收盘重新站上 MA20（{ma20:.2f}），并伴随成交量放大")
+    if res is not None:
+        if close >= res:
+            conditions.append(f"已贴近 20 日压力（{res:.2f}），放量突破并站稳才算打开空间")
+        else:
+            conditions.append(f"上行确认：放量突破 20 日压力（{res:.2f}）后再看高一线")
+    if j_val > 100 or rsi >= 80:
+        conditions.append(f"不追高：KDJ J={j_val:.1f}、RSI={rsi:.1f} 处于超买区，等回落到 J<90 或回踩 MA20 再观察")
+    if score >= 60 and hist > 0:
+        conditions.append("动量配合：MACD 红柱没有明显缩短前，趋势判断维持")
+
+    invalidations = []
+    if close > ma20:
+        invalidations.append(f"判断失效：收盘跌破 MA20（{ma20:.2f}）")
+    else:
+        invalidations.append(f"弱势延续：收盘跌破 20 日支撑（{sup:.2f}）")
+        invalidations.append(f"转强前不左侧抄底，评分回到 45 以上且站上 MA20（{ma20:.2f}）再重新评估")
+    invalidations.append(f"风险升级：收盘跌破 20 日支撑（{sup:.2f}），或 MACD 出现死叉")
+    if ma60 is not None and close > ma60:
+        invalidations.append(f"中期防线参考：MA60（{ma60:.2f}），跌破意味着中期趋势也需要重新确认")
+
+    cap = max_position_pct if max_position_pct is not None else "个人设定上限"
+    position_note = f"仓位纪律：单只标的不超过总仓位的 {cap}%，分笔而非一次满仓，不融资；上述条件只用于观察与复盘，不构成买卖建议。"
+
+    return {
+        "action": action,
+        "stance": stance,
+        "conditions": conditions,
+        "invalidations": invalidations,
+        "risk_notes": list(ev.get("risks") or []),
+        "position_note": position_note,
+    }

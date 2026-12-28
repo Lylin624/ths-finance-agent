@@ -53,18 +53,23 @@ def _env(name: str, default: str = "") -> str:
     return str(_dotenv().get(name, default)).strip()
 
 
-def get_config() -> Dict[str, Any]:
+def get_config(strong: bool = False) -> Dict[str, Any]:
+    """strong=True 时，若配置了 LLM_MODEL_STRONG 则用强模型档，否则仍用默认模型。"""
     enabled_raw = _env("LLM_ENABLED", "auto").lower()
     enabled = enabled_raw not in ("0", "false", "off", "no")
     api_key = _env("LLM_API_KEY") or _env("DEEPSEEK_API_KEY") or _env("OPENAI_API_KEY")
     base_url = (_env("LLM_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
-    model = _env("LLM_MODEL") or DEFAULT_MODEL
+    fast_model = _env("LLM_MODEL") or DEFAULT_MODEL
+    strong_model = _env("LLM_MODEL_STRONG")
+    use_strong = bool(strong and strong_model)
+    model = strong_model if use_strong else fast_model
     try:
         timeout = int(_env("LLM_TIMEOUT") or "60")
     except ValueError:
         timeout = 60
     return {"enabled": enabled, "configured": bool(api_key) and enabled, "api_key": api_key,
-            "base_url": base_url, "model": model, "timeout": timeout}
+            "base_url": base_url, "model": model, "tier": "strong" if use_strong else "fast",
+            "fast_model": fast_model, "strong_model": strong_model, "timeout": timeout}
 
 
 def is_configured() -> bool:
@@ -74,7 +79,8 @@ def is_configured() -> bool:
 def public_status() -> Dict[str, Any]:
     cfg = get_config()
     host = urlparse(cfg["base_url"]).netloc if cfg["configured"] else ""
-    return {"configured": cfg["configured"], "enabled": cfg["enabled"], "model": cfg["model"] if cfg["configured"] else "", "base_host": host}
+    return {"configured": cfg["configured"], "enabled": cfg["enabled"], "model": cfg["model"] if cfg["configured"] else "",
+            "strong_model": cfg["strong_model"] if cfg["configured"] else "", "base_host": host}
 
 
 def _endpoint(base_url: str) -> str:

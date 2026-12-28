@@ -94,10 +94,27 @@ def test_nl_keyword() -> List[str]:
     return ["test_nl_keyword: PASS (3 句自然语言均正确抠出股票名)"]
 
 
+def test_playbook() -> List[str]:
+    """操作框架：评分中性的样本应给出条件式观察要点与失效条件，不出现确定性买卖指令。"""
+    from strategy import build_playbook
+    ev = {
+        "score": 54, "rating": "中性", "risks": [], "signals": ["均线多头排列(MA5>MA10>MA20)"],
+        "reasons": ["收盘站上MA20(+10)"],
+        "latest": {"close": 1526.75, "ma20": 1492.04, "ma60": 1395.83, "support20": 1424.50, "resistance20": 1539.75,
+                   "j": 89.2, "rsi14": 59.4, "macd_hist": -1.224},
+    }
+    pb = build_playbook(ev, 10)
+    assert pb["action"] and pb["stance"]
+    assert any("MA20" in x for x in pb["conditions"]) and any("MA20" in x or "支撑" in x for x in pb["invalidations"])
+    assert "10%" in pb["position_note"] and "不构成买卖建议" in pb["position_note"]
+    assert "买入" not in pb["action"] and "卖出" not in pb["action"]
+    return ["test_playbook: PASS (中性样本生成触发/失效条件与仓位纪律，无买卖指令)"]
+
+
 def run_all() -> Tuple[bool, List[str]]:
     lines: List[str] = []
     ok = True
-    for fn in (test_indicators, test_parse_payload, test_no_lookahead, test_official_mapping, test_nl_keyword):
+    for fn in (test_indicators, test_parse_payload, test_no_lookahead, test_official_mapping, test_nl_keyword, test_playbook):
         try:
             lines.extend(fn())
         except Exception as exc:

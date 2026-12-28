@@ -318,6 +318,82 @@ def fetch_official_kline(
     return payload
 
 
+def fetch_official_valuation(code: str, *, refresh: bool = False) -> Dict[str, Any]:
+    """官方 A 股估值快照（PE/PB/PS/PCF），按标的当日缓存。"""
+    info = normalize_symbol(code)
+    thscode = info["thscode"]
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    today = datetime.now().strftime("%Y%m%d")
+    cache_path = CACHE_DIR / f"valuation_{info['exchange']}{info['symbol']}_{today}.json"
+    if not refresh and cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            cached["cached"] = True
+            return cached
+        except ValueError:
+            pass
+    data = _official_get("/api/a-share/valuations/snapshot", {"thscodes": thscode})
+    payload_data = data.get("data") or {}
+    items = payload_data.get("item") or []
+    it = next((x for x in items if x.get("thscode") == thscode), None)
+    if not it:
+        raise ThsError(f"官方估值接口未返回 {thscode} 的数据")
+    out = {
+        "thscode": thscode,
+        "name": it.get("name"),
+        "pe_ttm": it.get("pe_ttm"),
+        "pe_mrq": it.get("pe_mrq"),
+        "pb_mrq": it.get("pb_mrq"),
+        "ps_ttm": it.get("ps_ttm"),
+        "pcf_ttm": it.get("pcf_ttm"),
+        "timestamp": payload_data.get("timestamp"),
+        "source": "同花顺官方 Financial-API 估值快照",
+        "cached": False,
+    }
+    cache_path.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+INDEX_NAMES = {"000300.SH": "沪深300", "000001.SH": "上证指数", "399001.SZ": "深证成指", "399006.SZ": "创业板指"}
+
+
+def fetch_official_index_kline(thscode: str = "000300.SH", bars: int = 120, *, refresh: bool = False) -> Dict[str, Any]:
+    """官方指数历史日 K（近 5 个自然年窗口内取最近 bars 根），默认沪深 300。"""
+    thscode = str(thscode).strip().upper()
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    today = datetime.now().strftime("%Y%m%d")
+    safe = thscode.replace(".", "_")
+    cache_path = CACHE_DIR / f"official_index_{safe}_{bars}_{today}.json"
+    if not refresh and cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            cached["cached"] = True
+            return cached
+        except ValueError:
+            pass
+    now_ms = int(time.time() * 1000)
+    start_ms = int((time.time() - 2 * 365.25 * 86400) * 1000)
+    data = _official_get("/api/a-share-index/prices/historical", {"thscode": thscode, "interval": "1d", "start": start_ms, "end": now_ms})
+    payload_data = data.get("data") or {}
+    rows = map_official_bars(payload_data.get("item") or [])
+    if not rows:
+        raise ThsError(f"官方指数接口未返回 {thscode} 的日 K 数据")
+    rows = rows[-bars:]
+    payload = {
+        "thscode": thscode,
+        "name": INDEX_NAMES.get(thscode, thscode),
+        "fetched_at": datetime.now().isoformat(timespec="seconds"),
+        "source": "同花顺官方 Financial-API 指数日K",
+        "bars": len(rows),
+        "first_date": rows[0]["date"],
+        "last_date": rows[-1]["date"],
+        "rows": rows,
+        "cached": False,
+    }
+    cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return payload
+
+
 # --------------------------------------------------------------------------
 # 公开日 K 接口（免 Key，兜底/对比）
 # --------------------------------------------------------------------------

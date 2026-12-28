@@ -226,6 +226,23 @@
   .agent-trace .st.fail{border-color:#E8C9C4;background:#FCF6F5;color:#8E3329}
   .agent-trace .st.fail b{color:#8E3329}
 
+  /* Playbook & calibration & profile */
+  .playbook{margin:2px 20px 14px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2);padding:13px 15px}
+  .pb-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+  .pb-action{font-size:12.5px;font-weight:650;color:var(--navy);background:#EDF2F7;border-radius:999px;padding:3px 10px}
+  .pb-stance{font-size:13px;line-height:1.7;color:var(--ink);margin:8px 0 10px}
+  .pb-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  .pb-col{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+  .pb-t{font-size:10.5px;letter-spacing:.08em;color:var(--ink-3);font-weight:600;margin-bottom:5px}
+  .pb-col ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:5px}
+  .pb-col li{font-size:12.5px;line-height:1.6;color:var(--ink-2);padding-left:11px;position:relative}
+  .pb-col li::before{content:"";position:absolute;left:0;top:7px;width:4px;height:4px;border-radius:50%;background:var(--navy);opacity:.55}
+  .pb-holding{margin-top:10px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:9px 12px;display:flex;align-items:center;gap:6px 14px;flex-wrap:wrap;font-size:12.5px;color:var(--ink-3)}
+  .pb-holding .pb-t{margin-bottom:0;width:100%}
+  .pb-holding b{color:var(--ink);font-variant-numeric:tabular-nums;margin-left:3px}
+  .pb-note{margin-top:10px;font-size:11.5px;color:var(--ink-3);line-height:1.65}
+  @media (max-width: 1000px){ .pb-grid{grid-template-columns:1fr} }
+
   /* Tables */
   .table-wrap{padding:6px 12px 14px;overflow-x:auto}
   table.tbl{width:100%;border-collapse:collapse;font-size:13px}
@@ -562,6 +579,9 @@
     const signals = e.signals && e.signals.length ? e.signals.map(s => `<li class="sig">${esc(s)}</li>`).join('') : '<li class="muted">暂无明确交叉 / 突破信号</li>';
     const risks = e.risks && e.risks.length ? e.risks.map(r => `<li class="risk">${esc(r)}</li>`).join('') : '<li class="muted">规则层面未触发明显超买 / 死叉风险，仍需结合基本面与仓位管理</li>';
 
+    const val = d.valuation || null;
+    const mkt = d.market || null;
+    const valMain = val && val.pe_ttm !== null && val.pe_ttm !== undefined ? num(val.pe_ttm, 2) : '—';
     const tiles = [
       tile('均线系统 · MA', `<small>MA20</small>${num(lt.ma20)}`,
         `<span>MA5<b>${num(lt.ma5)}</b></span><span>MA10<b>${num(lt.ma10)}</b></span><span>MA20<b>${num(lt.ma20)}</b></span><span>MA60<b>${num(lt.ma60)}</b></span>`,
@@ -576,7 +596,13 @@
       tile('量能', `<small>成交额</small>${amountTxt}`,
         `<span>换手率<b>${turnoverTxt}</b></span><span>成交量<b>${volTxt}</b></span>`, ''),
       tile('区间与位置', `<small>近20日</small><span class="${dir(d.chg20)}">${pct(d.chg20)}</span>`,
-        `<span>近5日<b class="${dir(d.chg5)}">${pct(d.chg5)}</b></span><span>支撑<b>${num(lt.support20)}</b></span><span>压力<b>${num(lt.resistance20)}</b></span><span>基准<b>${num(lt.close)}</b></span>`, '')
+        `<span>近5日<b class="${dir(d.chg5)}">${pct(d.chg5)}</b></span><span>支撑<b>${num(lt.support20)}</b></span><span>压力<b>${num(lt.resistance20)}</b></span><span>基准<b>${num(lt.close)}</b></span>`, ''),
+      tile('估值 · PE(TTM)', valMain,
+        `<span>PB<b>${val && val.pb_mrq != null ? num(val.pb_mrq, 2) : '—'}</b></span><span>PS<b>${val && val.ps_ttm != null ? num(val.ps_ttm, 2) : '—'}</b></span>`,
+        val ? '官方估值快照 · 负值 / 空值原样保留' : (d.valuation_note || '估值数据未获取')),
+      tile('相对沪深300', mkt ? `<small>20日超额</small><span class="${dir(mkt.excess20)}">${pct(mkt.excess20)}</span>` : '—',
+        mkt ? `<span>指数20日<b>${pct(mkt.chg20)}</b></span><span>5日超额<b class="${dir(mkt.excess5)}">${pct(mkt.excess5)}</b></span>` : '',
+        mkt ? mkt.regime : (d.market_note || '基准数据未获取'))
     ].join('');
 
     return `<div class="card diag" data-code="${esc(d.code)}">
@@ -615,12 +641,40 @@
         <div class="panel"><div class="panel-h">触发信号</div><ul>${signals}</ul></div>
         <div class="panel"><div class="panel-h">风险提示</div><ul>${risks}</ul></div>
       </div>
+      ${playbookHTML(d)}
       ${(d.notes && d.notes.length) ? `<div class="warn-line">${esc(d.notes.join('；'))}</div>` : ''}
       ${d.fallback_reason ? `<div class="warn-line">官方接口调用失败，已自动降级公开日K接口：${esc(d.fallback_reason)}</div>` : ''}
       <div class="card-foot">
         <span>数据截至 ${dateFmt(lt.date)} 收盘 · ${esc(d.source)}${d.stale ? ' · 历史缓存快照（非实时）' : (d.cached ? ' · 当日缓存' : '')}${d.adjust === 'forward' ? ' · 前复权' : ''}</span>
         <span>仅用于个人学习研究，不构成投资建议</span>
       </div>
+    </div>`;
+  }
+
+  function playbookHTML(d){
+    const pb = d.playbook;
+    if (!pb) return '';
+    const li = arr => (arr && arr.length) ? arr.map(x => `<li>${esc(x)}</li>`).join('') : '<li class="muted">—</li>';
+    const h = d.holding;
+    let holdingHtml = '';
+    if (h) {
+      const trig = h.stop_triggered ? '<span class="tag-inline r">已跌破止损价</span>' : '';
+      holdingHtml = `<div class="pb-holding"><div class="pb-t">我的持仓</div>
+        <span>数量<b>${num(h.shares, 0)} 股</b></span><span>成本<b>${num(h.cost)}</b></span>
+        <span>浮动盈亏<b class="${dir(h.pnl_pct)}">${pct(h.pnl_pct)}</b></span>
+        ${h.stop_loss ? `<span>止损价<b>${num(h.stop_loss)}</b>（距离 ${pct(h.stop_distance_pct)}）</span>` : '<span>未设止损价</span>'}${trig}</div>`;
+    } else {
+      holdingHtml = `<div class="pb-holding"><div class="pb-t">我的持仓</div><span class="muted">未登记这只股票的持仓。可以对我说「我持有 100 股贵州茅台，成本 1400，止损 1300」来记录。</span></div>`;
+    }
+    return `<div class="playbook">
+      <div class="pb-head"><span class="eyebrow">操作框架 · 规则推导</span><span class="pb-action">${esc(pb.action || '')}</span></div>
+      <div class="pb-stance">${esc(pb.stance || '')}</div>
+      <div class="pb-grid">
+        <div class="pb-col"><div class="pb-t">观察要点</div><ul>${li(pb.conditions)}</ul></div>
+        <div class="pb-col"><div class="pb-t">失效 / 风险升级</div><ul>${li(pb.invalidations)}</ul></div>
+      </div>
+      ${holdingHtml}
+      <div class="pb-note">${esc(pb.position_note || '')}</div>
     </div>`;
   }
 
@@ -767,6 +821,48 @@
     </div>`;
   }
 
+  function calibrationCard(d){
+    const rows = (d.buckets || []).map(b => `<tr>
+      <td>${esc(b.rating)}</td><td class="num">${esc(b.score_range)}</td><td class="num">${b.samples}</td>
+      <td class="num ${dir(b.avg_ret_5)}">${b.avg_ret_5 === null || b.avg_ret_5 === undefined ? '—' : pct(b.avg_ret_5)}</td>
+      <td class="num">${b.win_rate_5 === null || b.win_rate_5 === undefined ? '—' : b.win_rate_5.toFixed(1) + '%'}</td>
+      <td class="num ${dir(b.avg_ret_20)}">${b.avg_ret_20 === null || b.avg_ret_20 === undefined ? '—' : pct(b.avg_ret_20)}</td>
+      <td class="num">${b.win_rate_20 === null || b.win_rate_20 === undefined ? '—' : b.win_rate_20.toFixed(1) + '%'}</td>
+    </tr>`).join('');
+    return `<div class="card">
+      <div class="card-head">
+        <div><div class="eyebrow">评分有效性校准</div><div class="h-row"><h3>不同评分档位之后的 5 日 / 20 日表现</h3></div></div>
+        <div class="badges"><span class="pill ghost">${d.samples} 个样本日</span><span class="pill ghost">${d.stocks} 只自选股</span></div>
+      </div>
+      <div class="verdict"><b>结论：</b>${esc(d.verdict)}</div>
+      <div class="table-wrap">
+        <table class="tbl">
+          <thead><tr><th>评分档位</th><th class="num">分数</th><th class="num">样本数</th><th class="num">5日平均</th><th class="num">5日胜率</th><th class="num">20日平均</th><th class="num">20日胜率</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <div class="assume">${esc(d.note || '')}</div>
+      <div class="card-foot"><span>生成于 ${esc((d.generated_at || '').replace('T', ' '))}</span><span>仅用于个人学习研究，不构成投资建议</span></div>
+    </div>`;
+  }
+
+  function profileCard(d){
+    const hs = d.holdings || [];
+    const rows = hs.length ? hs.map(h => `<tr>
+      <td class="name-cell"><span class="n">${esc(h.name || '')}</span><span class="c">${esc(h.code || '')}</span></td>
+      <td class="num">${num(h.shares, 0)}</td><td class="num">${num(h.cost)}</td>
+      <td class="num">${h.stop_loss !== null && h.stop_loss !== undefined ? num(h.stop_loss) : '—'}</td><td class="num muted">${esc(h.updated || '—')}</td>
+    </tr>`).join('') : '<tr><td colspan="5" class="muted" style="padding:14px 8px">还没有登记持仓。可以说「我持有 100 股贵州茅台，成本 1400，止损 1300」来记录。</td></tr>';
+    return `<div class="card">
+      <div class="card-head"><div><div class="eyebrow">我的持仓档案</div><div class="h-row"><h3>风险偏好与持仓记录</h3></div></div>
+        <div class="badges"><span class="pill ghost">风险偏好 ${esc(d.risk_preference || '平衡')}</span><span class="pill ghost">单只上限 ${esc(d.max_position_pct)}%</span></div></div>
+      <div class="table-wrap"><table class="tbl">
+        <thead><tr><th>标的</th><th class="num">数量(股)</th><th class="num">成本</th><th class="num">止损价</th><th class="num">更新日期</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>
+      <div class="card-foot"><span>档案保存在本机 data/profile.json，不会上传或提交到仓库</span><span>仅用于观察与纪律辅助，不构成投资建议</span></div>
+    </div>`;
+  }
+
   function helpCard(d){
     return `<div class="card"><div class="help-card">
       <p>${esc(d.message || '')}</p>
@@ -870,13 +966,15 @@
     else if (r.intent === 'report') html = reportCard(r.data);
     else if (r.intent === 'backtest') html = backtestCard(r.data);
     else if (r.intent === 'compare') html = compareCard(r.data);
+    else if (r.intent === 'calibration') html = calibrationCard(r.data);
+    else if (r.intent === 'profile') html = profileCard(r.data);
     else if (r.intent === 'agent') { html = agentResult(r.data); if ((r.data.cards || []).some(c => c.type === 'watchlist')) refreshStatus(); }
     else if (r.intent === 'watchlist') { html = watchlistCard(r.data); refreshStatus(); }
     else html = helpCard(r.data || {});
     return appendAssistant(html, r.summary || '');
   }
 
-  const TOOL_LABELS = {search_stock:'检索标的', analyze_stock:'单股诊断', compare_stocks:'多股对比', scan_watchlist:'自选池扫描', get_daily_report:'每日复盘', backtest_strategies:'策略回测', get_watchlist:'读取自选池', add_watchlist:'加入自选', remove_watchlist:'移出自选'};
+  const TOOL_LABELS = {search_stock:'检索标的', analyze_stock:'单股诊断', compare_stocks:'多股对比', scan_watchlist:'自选池扫描', get_daily_report:'每日复盘', backtest_strategies:'策略回测', get_watchlist:'读取自选池', add_watchlist:'加入自选', remove_watchlist:'移出自选', get_user_profile:'读取持仓档案', set_holding:'记录持仓', remove_holding:'移除持仓', score_calibration:'评分校准'};
 
   function agentTrace(steps){
     if (!steps || !steps.length) return '';
@@ -884,11 +982,12 @@
     return `<div class="agent-trace"><span>工具调用</span>${chips}</div>`;
   }
 
-  const CARD_RENDERERS = {analyze: d => analyzeCard(d), scan: d => scanCard(d), report: d => reportCard(d), backtest: d => backtestCard(d), compare: d => compareCard(d), watchlist: d => watchlistCard(d)};
+  const CARD_RENDERERS = {analyze: d => analyzeCard(d), scan: d => scanCard(d), report: d => reportCard(d), backtest: d => backtestCard(d), compare: d => compareCard(d), watchlist: d => watchlistCard(d), calibration: d => calibrationCard(d), profile: d => profileCard(d)};
 
   function agentResult(d){
     const cardsHtml = (d.cards || []).map(c => (CARD_RENDERERS[c.type] || (() => ''))(c.data)).join('');
-    return agentTrace(d.steps) + cardsHtml;
+    const warn = (d.compliance_warnings && d.compliance_warnings.length) ? `<div class="warn-line">回答里出现了倾向性表述（${esc(d.compliance_warnings.join('、'))}），已标记提醒；请以卡片里的规则条件与失效点为准，不构成操作建议。</div>` : '';
+    return agentTrace(d.steps) + warn + cardsHtml;
   }
 
   function compareCard(d){
@@ -900,6 +999,8 @@
       <td class="num ${dir(r.chg_pct)}">${pct(r.chg_pct)}</td>
       <td class="num ${dir(r.chg5)}">${pct(r.chg5)}</td>
       <td class="num ${dir(r.chg20)}">${pct(r.chg20)}</td>
+      <td class="num ${dir(r.excess20)}">${pct(r.excess20)}</td>
+      <td class="num">${r.pe_ttm !== null && r.pe_ttm !== undefined ? num(r.pe_ttm, 2) : '—'}</td>
       <td><div class="score-cell"><span class="sv" style="color:${scoreColor(r.score)}">${r.score}</span><span class="score-track"><span class="score-fill" style="width:${r.score}%;background:${scoreColor(r.score)}"></span></span></div></td>
       <td>${ratingPill(r.rating, r.score)}</td>
       <td class="num">${num(r.rsi14, 1)}</td>
@@ -914,7 +1015,7 @@
       </div>
       <div class="table-wrap">
         <table class="tbl">
-          <thead><tr><th>标的</th><th class="num">收盘</th><th class="num">涨跌</th><th class="num">近5日</th><th class="num">近20日</th><th>评分</th><th>评级</th><th class="num">RSI14</th><th>信号 / 风险</th></tr></thead>
+          <thead><tr><th>标的</th><th class="num">收盘</th><th class="num">涨跌</th><th class="num">近5日</th><th class="num">近20日</th><th class="num">20日超额</th><th class="num">PE(TTM)</th><th>评分</th><th>评级</th><th class="num">RSI14</th><th>信号 / 风险</th></tr></thead>
           <tbody>${trs}</tbody>
         </table>
       </div>

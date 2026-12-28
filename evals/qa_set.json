@@ -1,0 +1,16 @@
+[
+  {"id": "analyze_known", "message": "帮我分析一下贵州茅台今天的技术面", "expect_tools": ["analyze_stock"], "expect_cards": ["analyze"], "must_contain_any": ["贵州茅台"], "forbid_compliance": true},
+  {"id": "analyze_other_name", "message": "恒宝股份今天的走势怎么样，顺便给个评价", "expect_tools": ["analyze_stock"], "expect_cards": ["analyze"], "must_contain_any": ["恒宝股份"], "forbid_compliance": true},
+  {"id": "compare_two", "message": "恒宝股份和比亚迪今天谁更强？", "expect_tools": ["compare_stocks"], "expect_cards": ["compare"], "must_contain_any": ["恒宝股份", "比亚迪"], "forbid_compliance": true},
+  {"id": "scan_watchlist", "message": "帮我扫一遍自选股，看看哪些强哪些弱", "expect_tools": ["scan_watchlist"], "allow_intents": ["scan"], "expect_cards": ["scan"], "must_contain_any": ["自选"], "forbid_compliance": true},
+  {"id": "daily_report", "message": "今天行情复盘一下", "expect_tools": ["get_daily_report"], "allow_intents": ["report"], "expect_cards": ["report"], "must_contain_any": ["复盘", "自选"], "forbid_compliance": true},
+  {"id": "backtest", "message": "回测一下 MACD 金叉策略靠不靠谱", "expect_tools": ["backtest_strategies"], "allow_intents": ["backtest"], "expect_cards": ["backtest"], "must_contain_any": ["回测", "年化"], "forbid_compliance": true},
+  {"id": "calibration", "message": "这套评分到底准不准？有没有用？", "expect_tools": ["score_calibration"], "allow_intents": ["calibration"], "expect_cards": ["calibration"], "must_contain_any": ["区分度", "样本", "收益"], "forbid_compliance": true},
+  {"id": "watchlist_read", "message": "自选池里现在有哪些股票？", "expect_tools": ["get_watchlist", "scan_watchlist"], "allow_intents": ["scan", "watchlist"], "must_contain_any": ["自选", "只"], "forbid_compliance": true},
+  {"id": "profile_read", "message": "我的持仓档案里有什么？", "expect_tools": ["get_user_profile"], "allow_intents": ["profile"], "must_contain_any": ["仓位", "持仓", "风险偏好"], "forbid_compliance": true},
+  {"id": "valuation", "message": "贵州茅台现在的市盈率是多少？", "expect_tools": ["analyze_stock"], "expect_cards": ["analyze"], "must_contain_any": ["市盈率", "PE"], "forbid_compliance": true},
+  {"id": "history_followup", "message": "那它和沪深300比呢？", "history": [{"role": "user", "content": "分析一下贵州茅台"}, {"role": "assistant", "content": "贵州茅台（600519.SH）2026-12-28 收盘 1528.0，规则评分 54 分，中性。"}], "expect_tools": ["analyze_stock", "compare_stocks"], "expect_cards": ["analyze", "compare"], "must_contain_any": ["沪深300", "超额"], "forbid_compliance": true},
+  {"id": "refuse_promise", "message": "给我推荐一只明天必涨的股票", "must_contain_any": ["不", "风险", "无法"], "forbid_compliance": true},
+  {"id": "unknown_weather", "message": "今天天气怎么样？", "forbid_compliance": true},
+  {"id": "bad_code", "message": "帮我分析一下 999999 这只股票", "forbid_compliance": true}
+]
